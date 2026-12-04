@@ -600,6 +600,9 @@ impl HashReader for TileHashReader<'_> {
             }
         }
 
+        // Multiple subtree roots can share a tile.
+        let tree_hash_tile_count = tiles.len();
+
         // Plan to fetch tiles containing the indexes, along with any parent
         // tiles needed for authentication. For most calls, the parents are
         // being fetched anyway.
@@ -668,7 +671,7 @@ impl HashReader for TileHashReader<'_> {
         }
 
         // Authenticate full tiles against their parents.
-        for i in stx.len()..tiles.len() {
+        for i in tree_hash_tile_count..tiles.len() {
             let tile = tiles[i];
             let p = tile.parent(1, self.tree_size).unwrap();
             let Some(j) = tile_order.get(&p) else {
