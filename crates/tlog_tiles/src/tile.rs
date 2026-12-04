@@ -681,6 +681,8 @@ impl HashReader for TileHashReader<'_> {
             if h != Tile::subtree_hash(&data[i]) {
                 return Err(TlogError::InconsistentTile);
             }
+            #[cfg(test)]
+            tests::PARENT_CHECKS.with(|checks| checks.set(checks.get() + 1));
         }
 
         // Now we have all the tiles needed for the requested hashes,
@@ -882,6 +884,38 @@ mod tests {
             self.unsaved.set(new_size);
             Ok(out)
         }
+    }
+
+    thread_local! {
+        pub(super) static PARENT_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn checks_each_tile_outside_tree_hash_tiles() {
+        const TREE_SIZE: u64 = 11;
+        let mut storage = TestHashStorage::new();
+        let mut leaves = Vec::new();
+        for i in 0..TREE_SIZE {
+            let data = i.to_le_bytes();
+            storage.extend(stored_hashes(i, &data, &storage).unwrap());
+            leaves.push(record_hash(&data));
+        }
+
+        let mut tile_storage = TestTilesStorage::default();
+        for tile in Tile::new_tiles(tile_storage.height(), 0, TREE_SIZE) {
+            let data = tile.read_data(&storage).unwrap();
+            tile_storage.m.insert(tile, data);
+        }
+        let root = tree_hash(TREE_SIZE, &storage).unwrap();
+        let reader = TileHashReader::new(TREE_SIZE, root, &tile_storage);
+        let indexes: Vec<_> = (0..TREE_SIZE).map(|i| stored_hash_index(0, i)).collect();
+
+        // The three subtree roots occupy two tiles; two full leaf tiles need parent checks.
+        PARENT_CHECKS.with(|checks| {
+            checks.set(0);
+            assert_eq!(reader.read_hashes(&indexes).unwrap(), leaves);
+            assert_eq!(checks.get(), 2);
+        });
     }
 
     /// Cross-crate integration test: exercises the [`tlog`] math layer
