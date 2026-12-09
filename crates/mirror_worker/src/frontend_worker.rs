@@ -3,11 +3,11 @@
 
 //! HTTP entry point and protocol handlers.
 
+use std::collections::BTreeMap;
+
 use crate::{
     CONFIG,
-    cosigner_registry_do::{
-        RegistryLog, RegistryRecord, log_verifiers, merged_registry_logs, registry_record,
-    },
+    cosigner_registry_do::{RegistryLog, log_verifiers, merged_registry_logs, registry_record},
     load_mirror_signers, load_witness_signers,
     mirror_state_do::{PendingCheckpoint, UpdatePendingRequest, UpdatePendingResponse, state_stub},
 };
@@ -181,6 +181,7 @@ struct MetadataResponse<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mirror: Option<IdentityMetadata<'a>>,
     logs: Vec<LogMetadata>,
+    issuers: Vec<IssuerMetadata>,
 }
 
 #[serde_as]
@@ -210,6 +211,14 @@ struct LogMetadata {
     checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
+#[derive(Serialize)]
+struct IssuerMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    origins: Vec<String>,
+    checkpoint_signers: [CheckpointSignerMetadata; 1],
+}
+
 #[serde_as]
 #[derive(Serialize)]
 struct CheckpointSignerMetadata {
@@ -219,28 +228,7 @@ struct CheckpointSignerMetadata {
     public_key: Vec<u8>,
 }
 
-impl From<RegistryLog> for LogMetadata {
-    fn from(log: RegistryLog) -> Self {
-        let number = log
-            .origin
-            .strip_prefix(&log.signer_name)
-            .and_then(|suffix| suffix.strip_prefix(".0."));
-        Self {
-            description: log.description.map(|name| match number {
-                Some(number) => format!("{name} (log {number})"),
-                None => name,
-            }),
-            origin: log.origin,
-            checkpoint_signers: vec![CheckpointSignerMetadata {
-                name: log.signer_name,
-                algorithm: "subtree/v1",
-                public_key: log.public_key,
-            }],
-        }
-    }
-}
-
-fn metadata_logs(dynamic: Option<RegistryRecord>) -> Vec<LogMetadata> {
+fn metadata_logs() -> Vec<LogMetadata> {
     let mut logs = CONFIG
         .logs
         .iter()
@@ -258,13 +246,33 @@ fn metadata_logs(dynamic: Option<RegistryRecord>) -> Vec<LogMetadata> {
                 .collect(),
         })
         .collect::<Vec<_>>();
-    logs.extend(
-        merged_registry_logs(dynamic)
-            .into_iter()
-            .map(LogMetadata::from),
-    );
     logs.sort_by(|a, b| a.origin.cmp(&b.origin));
     logs
+}
+
+fn metadata_issuers(logs: Vec<RegistryLog>) -> Vec<IssuerMetadata> {
+    let mut issuers = BTreeMap::new();
+    for log in logs {
+        let issuer = issuers
+            .entry(log.signer_name.clone())
+            .or_insert_with(|| IssuerMetadata {
+                description: log.description,
+                origins: Vec::new(),
+                checkpoint_signers: [CheckpointSignerMetadata {
+                    name: log.signer_name,
+                    algorithm: "subtree/v1",
+                    public_key: log.public_key,
+                }],
+            });
+        issuer.origins.push(log.origin);
+    }
+    issuers
+        .into_values()
+        .map(|mut issuer| {
+            issuer.origins.sort();
+            issuer
+        })
+        .collect()
 }
 
 #[worker::send]
@@ -329,7 +337,8 @@ async fn metadata(State(env): State<Env>) -> ApiResult<impl IntoResponse> {
             submission_prefix: &CONFIG.submission_prefix,
             witness,
             mirror,
-            logs: metadata_logs(dynamic_logs),
+            logs: metadata_logs(),
+            issuers: metadata_issuers(merged_registry_logs(dynamic_logs)),
         }),
     ))
 }
@@ -522,29 +531,48 @@ fn tlog_size_conflict(size: u64) -> axum::response::Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogMetadata, RegistryLog, add_accept_encoding};
+    use super::{RegistryLog, add_accept_encoding, metadata_issuers};
     use axum::http::header::ACCEPT_ENCODING;
 
-    #[test]
-    fn registry_descriptions_distinguish_origins_with_the_same_signer() {
-        let signer_name = "oid/1.3.6.1.4.1.32473.1";
-        for number in [2, 3] {
-            let origin = format!("{signer_name}.0.{number}");
-            let metadata = LogMetadata::from(RegistryLog {
-                description: Some("Test CA".to_owned()),
-                origin: origin.clone(),
-                signer_name: signer_name.to_owned(),
-                public_key: vec![1, 2, 3],
-                realm: None,
-            });
-            assert_eq!(
-                metadata.description,
-                Some(format!("Test CA (log {number})"))
-            );
-            assert_eq!(metadata.origin, origin);
-            assert_eq!(metadata.checkpoint_signers[0].name, signer_name);
-            assert_eq!(metadata.checkpoint_signers[0].public_key, [1, 2, 3]);
+    fn issuer_log(signer_name: &str, number: u8) -> RegistryLog {
+        RegistryLog {
+            description: Some("Test CA".to_owned()),
+            origin: format!("{signer_name}.0.{number}"),
+            signer_name: signer_name.to_owned(),
+            public_key: vec![1, 2, 3],
+            realm: None,
         }
+    }
+
+    #[test]
+    fn metadata_groups_by_issuer_even_when_descriptions_match() {
+        let first = "oid/1.3.6.1.4.1.32473.1";
+        let second = "oid/1.3.6.1.4.1.32473.2";
+        let issuers = metadata_issuers(vec![
+            issuer_log(first, 4),
+            issuer_log(second, 2),
+            issuer_log(first, 3),
+        ]);
+        assert_eq!(issuers.len(), 2);
+        assert_eq!(issuers[0].description.as_deref(), Some("Test CA"));
+        assert_eq!(issuers[0].checkpoint_signers[0].name, first);
+        assert_eq!(issuers[0].checkpoint_signers[0].public_key, [1, 2, 3]);
+        assert_eq!(
+            issuers[0].origins,
+            [format!("{first}.0.3"), format!("{first}.0.4")]
+        );
+        assert_eq!(issuers[1].checkpoint_signers[0].name, second);
+        assert_eq!(issuers[1].origins, [format!("{second}.0.2")]);
+    }
+
+    #[test]
+    fn metadata_lists_only_present_origins() {
+        let signer = "oid/1.3.6.1.4.1.32473.1";
+        let issuers = metadata_issuers(vec![issuer_log(signer, 1), issuer_log(signer, 3)]);
+        assert_eq!(
+            issuers[0].origins,
+            [format!("{signer}.0.1"), format!("{signer}.0.3")]
+        );
     }
 
     #[tokio::test]
