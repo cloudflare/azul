@@ -705,6 +705,7 @@ struct MetadataResponse {
     mirror: Option<IdentityMetadata>,
     submission_prefix: String,
     logs: Vec<LogMetadata>,
+    issuers: Vec<IssuerMetadata>,
 }
 
 #[serde_as]
@@ -729,6 +730,13 @@ struct PublicKeyMetadata {
 struct LogMetadata {
     description: Option<String>,
     origin: String,
+    checkpoint_signers: Vec<CheckpointSignerMetadata>,
+}
+
+#[derive(Deserialize, Debug)]
+struct IssuerMetadata {
+    description: Option<String>,
+    origins: Vec<String>,
     checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
@@ -832,14 +840,17 @@ async fn tlog_mirror_end_to_end() {
     assert_eq!(ed_log_meta.checkpoint_signers[0].name, OTHER_LOG_ORIGIN);
     assert_eq!(ed_log_meta.checkpoint_signers[0].algorithm, "ed25519");
 
-    let dynamic_meta = meta
-        .logs
-        .iter()
-        .find(|log| log.origin == DYNAMIC_LOG_ORIGIN)
-        .unwrap_or_else(|| panic!("metadata does not list {DYNAMIC_LOG_ORIGIN}"));
+    assert!(meta.logs.iter().all(|log| log.origin != DYNAMIC_LOG_ORIGIN));
+    let [dynamic_meta] = meta.issuers.as_slice() else {
+        panic!("expected one issuer, got {:?}", meta.issuers);
+    };
     assert_eq!(
         dynamic_meta.description.as_deref(),
-        Some("Integration fixture (log 1)")
+        Some("Integration fixture")
+    );
+    assert_eq!(
+        dynamic_meta.origins,
+        [1, 2, 3, 4].map(|number| format!("{DYNAMIC_LOG_KEY_NAME}.0.{number}"))
     );
     assert_eq!(dynamic_meta.checkpoint_signers.len(), 1);
     assert_eq!(
@@ -900,11 +911,10 @@ async fn tlog_mirror_end_to_end() {
     registry_fixture.set_mode(RegistryFixtureMode::HttpFailure);
     trigger_scheduled_sync().await;
     assert!(
-        fetch_metadata()
-            .await
-            .logs
+        fetch_metadata().await.issuers.iter().any(|issuer| issuer
+            .origins
             .iter()
-            .any(|log| log.origin == DYNAMIC_LOG_ORIGIN),
+            .any(|origin| origin == DYNAMIC_LOG_ORIGIN)),
         "failed sync must retain the last-known-good dynamic origin",
     );
     let same_size_note =
@@ -923,12 +933,8 @@ async fn tlog_mirror_end_to_end() {
     registry_fixture.set_mode(RegistryFixtureMode::EmptyV2);
     trigger_scheduled_sync().await;
     assert!(
-        fetch_metadata()
-            .await
-            .logs
-            .iter()
-            .all(|log| log.origin != DYNAMIC_LOG_ORIGIN),
-        "empty v2 registry must remove the dynamic origin",
+        fetch_metadata().await.issuers.is_empty(),
+        "empty v2 registry must remove the dynamic issuer",
     );
     let r = post_add_checkpoint(&same_size_body).await;
     assert_eq!(

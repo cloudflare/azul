@@ -31,9 +31,11 @@ omitting the list trusts no dynamic cosigner. The registry currently publishes
 applied on read, so changing the list takes effect without a re-synchronization.
 
 Witness and mirror monitoring prefixes are backed by separate public R2 buckets.
-The Worker only serves submission and metadata APIs. `/metadata` lists each
-checkpoint origin separately, even when multiple origins share an issuer key.
-Descriptions from the Chrome registry include the log number.
+The Worker only serves submission and metadata APIs. In `/metadata`, `logs`
+contains statically configured origins, and `issuers` groups Chrome registry
+origins by issuer OID (the checkpoint signer name derived from `base_id`). Each
+issuer includes a sorted list of exact `origins` and one `checkpoint_signers`
+entry.
 
 Mirror upload tickets use the key service AES-256-GCM key named
 `MIRROR_TICKET_KEY` when `KEY_SERVICE` is bound. New tickets use only its
