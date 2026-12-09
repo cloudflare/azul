@@ -5,7 +5,9 @@
 
 use crate::{
     CONFIG,
-    cosigner_registry_do::{log_verifiers, merged_registry_logs, registry_record},
+    cosigner_registry_do::{
+        RegistryLog, RegistryRecord, log_verifiers, merged_registry_logs, registry_record,
+    },
     load_mirror_signers, load_witness_signers,
     mirror_state_do::{PendingCheckpoint, UpdatePendingRequest, UpdatePendingResponse, state_stub},
 };
@@ -217,7 +219,28 @@ struct CheckpointSignerMetadata {
     public_key: Vec<u8>,
 }
 
-fn metadata_logs(dynamic: Option<crate::cosigner_registry_do::RegistryRecord>) -> Vec<LogMetadata> {
+impl From<RegistryLog> for LogMetadata {
+    fn from(log: RegistryLog) -> Self {
+        let number = log
+            .origin
+            .strip_prefix(&log.signer_name)
+            .and_then(|suffix| suffix.strip_prefix(".0."));
+        Self {
+            description: log.description.map(|name| match number {
+                Some(number) => format!("{name} (log {number})"),
+                None => name,
+            }),
+            origin: log.origin,
+            checkpoint_signers: vec![CheckpointSignerMetadata {
+                name: log.signer_name,
+                algorithm: "subtree/v1",
+                public_key: log.public_key,
+            }],
+        }
+    }
+}
+
+fn metadata_logs(dynamic: Option<RegistryRecord>) -> Vec<LogMetadata> {
     let mut logs = CONFIG
         .logs
         .iter()
@@ -238,15 +261,7 @@ fn metadata_logs(dynamic: Option<crate::cosigner_registry_do::RegistryRecord>) -
     logs.extend(
         merged_registry_logs(dynamic)
             .into_iter()
-            .map(|log| LogMetadata {
-                description: log.description,
-                origin: log.origin,
-                checkpoint_signers: vec![CheckpointSignerMetadata {
-                    name: log.signer_name,
-                    algorithm: "subtree/v1",
-                    public_key: log.public_key,
-                }],
-            }),
+            .map(LogMetadata::from),
     );
     logs.sort_by(|a, b| a.origin.cmp(&b.origin));
     logs
@@ -507,8 +522,30 @@ fn tlog_size_conflict(size: u64) -> axum::response::Response {
 
 #[cfg(test)]
 mod tests {
-    use super::add_accept_encoding;
+    use super::{LogMetadata, RegistryLog, add_accept_encoding};
     use axum::http::header::ACCEPT_ENCODING;
+
+    #[test]
+    fn registry_descriptions_distinguish_origins_with_the_same_signer() {
+        let signer_name = "oid/1.3.6.1.4.1.32473.1";
+        for number in [2, 3] {
+            let origin = format!("{signer_name}.0.{number}");
+            let metadata = LogMetadata::from(RegistryLog {
+                description: Some("Test CA".to_owned()),
+                origin: origin.clone(),
+                signer_name: signer_name.to_owned(),
+                public_key: vec![1, 2, 3],
+                realm: None,
+            });
+            assert_eq!(
+                metadata.description,
+                Some(format!("Test CA (log {number})"))
+            );
+            assert_eq!(metadata.origin, origin);
+            assert_eq!(metadata.checkpoint_signers[0].name, signer_name);
+            assert_eq!(metadata.checkpoint_signers[0].public_key, [1, 2, 3]);
+        }
+    }
 
     #[tokio::test]
     async fn combined_mode_advertises_gzip() {

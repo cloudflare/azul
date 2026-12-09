@@ -839,7 +839,7 @@ async fn tlog_mirror_end_to_end() {
         .unwrap_or_else(|| panic!("metadata does not list {DYNAMIC_LOG_ORIGIN}"));
     assert_eq!(
         dynamic_meta.description.as_deref(),
-        Some("Integration fixture")
+        Some("Integration fixture (log 1)")
     );
     assert_eq!(dynamic_meta.checkpoint_signers.len(), 1);
     assert_eq!(
