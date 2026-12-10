@@ -26,7 +26,7 @@ use generic_log_worker::{
 };
 use serde::Serialize;
 use serde_with::{base64::Base64 as Base64As, serde_as};
-use signed_note::VerifierList;
+use signed_note::{Note, NoteSignature, VerifierList};
 use tlog_witness::{
     CONTENT_TYPE_TLOG_SIZE, MAX_REQUEST_BODY_SIZE, TrustedSignatureError,
     serialize_sign_subtree_response, validate_add_checkpoint_request, validate_sign_subtree_proof,
@@ -357,7 +357,14 @@ async fn add_checkpoint(
     let Some(verifiers) = log_verifiers(&env, origin).await? else {
         return Err(AppError::UnknownLogOrigin);
     };
-    verify_source_checkpoint(&checkpoint, &verifiers, "add-checkpoint")?;
+    let verified = verify_source_checkpoint(&checkpoint, &verifiers, "add-checkpoint")?;
+    // The note is stored as pending and later published with our witness or
+    // mirror cosignature appended. Any other submitted line, such as a forged
+    // one claiming our own identity, would be published with it and make the
+    // checkpoint fail verification for clients that trust that key.
+    let checkpoint = Note::new(checkpoint.text(), &verified).map_err(|error| {
+        AppError::InternalServerError(format!("rebuild verified checkpoint: {error:?}"))
+    })?;
 
     let update = UpdatePendingRequest {
         old_size,
@@ -379,10 +386,10 @@ async fn add_checkpoint(
 }
 
 fn verify_source_checkpoint(
-    checkpoint: &signed_note::Note,
+    checkpoint: &Note,
     verifiers: &VerifierList,
     handler: &str,
-) -> ApiResult<()> {
+) -> ApiResult<Vec<NoteSignature>> {
     verify_trusted_checkpoint_signature(checkpoint, verifiers).map_err(|error| match error {
         TrustedSignatureError::NoValidSignature(error) => {
             log::info!("{handler}: rejecting note: {error:?}");
@@ -434,7 +441,7 @@ async fn sign_subtree(State(env): State<Env>, body: Bytes) -> ApiResult<axum::re
     for (signer, verifier) in signers {
         let verifiers = VerifierList::new(vec![verifier]);
         match verify_trusted_checkpoint_signature(validated.checkpoint(), &verifiers) {
-            Ok(()) => {
+            Ok(_) => {
                 selected = Some(signer);
                 break;
             }

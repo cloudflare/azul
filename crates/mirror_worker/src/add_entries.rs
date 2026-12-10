@@ -590,7 +590,9 @@ async fn cosign_and_serve(
     let cosig_body = tlog_witness::serialize_add_checkpoint_response(&note_sigs);
 
     // The served object includes the mirror cosignature returned below.
-    let checkpoint_obj = [target.signed_note_bytes.as_slice(), &cosig_body].concat();
+    let checkpoint_obj = crate::mirror_state_do::append_cosignatures(&note, &note_sigs)
+        .map_err(|e| Error::from(format!("build mirror checkpoint: {e:?}")))?
+        .to_bytes();
 
     // Same-size commits rewrite R2 so retries repair an absent object.
     let committed = dispatch_commit(
