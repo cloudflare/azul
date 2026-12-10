@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Cloudflare, Inc.
 // Licensed under the BSD-3-Clause license found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-use signed_note::{Note, NoteError, VerifierList};
+use signed_note::{Note, NoteError, NoteSignature, VerifierList};
 use tlog_checkpoint::{CheckpointText, MalformedCheckpointTextError};
 use tlog_core::{
     EMPTY_HASH, Hash, Subtree, verify_consistency_proof, verify_subtree_consistency_proof,
@@ -83,7 +83,14 @@ pub enum TrustedSignatureError {
     VerifierInvariant(NoteError),
 }
 
-/// Require at least one valid checkpoint signature from `verifiers`.
+/// Require at least one valid checkpoint signature from `verifiers`, and
+/// return the signatures that verified.
+///
+/// Signatures from keys outside `verifiers` are not returned. A caller that
+/// stores or republishes the checkpoint should rebuild it from the returned
+/// signatures: an unverified line that claims a key some other party trusts,
+/// such as the caller's own cosigner identity, otherwise makes the whole
+/// note fail verification for that party.
 ///
 /// # Errors
 ///
@@ -93,10 +100,10 @@ pub enum TrustedSignatureError {
 pub fn verify_trusted_checkpoint_signature(
     checkpoint: &Note,
     verifiers: &VerifierList,
-) -> Result<(), TrustedSignatureError> {
+) -> Result<Vec<NoteSignature>, TrustedSignatureError> {
     checkpoint
         .verify(verifiers)
-        .map(|_| ())
+        .map(|(verified, _)| verified)
         .map_err(|error| match error {
             NoteError::UnverifiedNote | NoteError::InvalidSignature { .. } => {
                 TrustedSignatureError::NoValidSignature(error)
@@ -310,7 +317,7 @@ pub fn validate_checkpoint_transition(
 mod tests {
     use super::*;
     use base64::Engine as _;
-    use signed_note::{KeyName, NoteSignature};
+    use signed_note::KeyName;
     use tlog_core::{EMPTY_HASH, node_hash, record_hash};
 
     #[test]
@@ -484,6 +491,34 @@ mod tests {
             id,
             vec![1; 64],
         )
+    }
+
+    /// A caller rebuilds the note from the returned signatures, so a line
+    /// that only claims another identity, such as a forged witness line,
+    /// must not come back.
+    #[test]
+    fn trusted_checkpoint_signature_returns_only_verified_signatures() {
+        let signer = signed_note::Ed25519NoteSigner::new_from_encoded_key(
+            "PRIVATE+KEY+PeterNeumann+c74f20a3+AYEKFALVFGyNhPJEMzD1QIDr+Y7hfZx09iUvxdXHKDFz",
+        )
+        .unwrap();
+        let log_key = signed_note::Ed25519NoteVerifier::new_from_encoded_key(
+            "PeterNeumann+c74f20a3+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW",
+        )
+        .unwrap();
+        let forged = NoteSignature::new(
+            KeyName::new("witness.example".to_owned()).unwrap(),
+            7,
+            vec![0; 64],
+        );
+        let mut note = checkpoint_with(&[forged]);
+        note.add_sigs(&[&signer]).unwrap();
+
+        let verified =
+            verify_trusted_checkpoint_signature(&note, &VerifierList::new(vec![Box::new(log_key)]))
+                .unwrap();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].name().as_str(), "PeterNeumann");
     }
 
     /// The reference checkpoint selects the signing key, so it must carry

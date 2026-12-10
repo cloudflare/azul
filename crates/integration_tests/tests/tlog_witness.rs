@@ -533,6 +533,37 @@ async fn tlog_witness_end_to_end() {
         verify_witness_signature(&note, monitored.signatures(), &meta);
     }
 
+    // A same-size resubmission of the public checkpoint with a forged witness
+    // line ahead of the log signature passes the log-key check. The witness
+    // must not copy the forged line into the monitoring checkpoint, where it
+    // would make Note::verify reject the note under the witness key.
+    {
+        let monitored = fetch_monitored_checkpoint().await;
+        let (witness_sigs, log_sigs): (Vec<_>, Vec<_>) = monitored
+            .signatures()
+            .iter()
+            .cloned()
+            .partition(|sig| sig.name().as_str() == witness.name);
+        let mut sigs: Vec<NoteSignature> = witness_sigs
+            .iter()
+            .map(|sig| NoteSignature::new(sig.name().clone(), sig.id(), vec![0u8; 64]))
+            .collect();
+        sigs.extend(log_sigs);
+        let tampered = Note::new(monitored.text(), &sigs).unwrap();
+        let body = serialize_add_checkpoint_request(log.size(), &[], &tampered).unwrap();
+        let r = post_add_checkpoint(&body).await;
+        assert_eq!(
+            r.status,
+            200,
+            "forged witness line: body={:?}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let monitored = fetch_monitored_checkpoint().await;
+        assert_eq!(monitored.text(), tampered.text());
+        verify_witness_signature(&tampered, monitored.signatures(), &meta);
+        assert_eq!(monitored.signatures().len(), 1 + witness.public_keys.len());
+    }
+
     // ----------------------- (4) Stale old_size → 409 -----------------------
     // At this point the witness has recorded size = 2. Advance our local log
     // to size = 4 and submit with old=1 (stale).

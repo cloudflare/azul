@@ -30,7 +30,7 @@ use generic_log_worker::ObjectBackend;
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64 as Base64As, serde_as};
 use sha2::{Digest as _, Sha256};
-use signed_note::Note;
+use signed_note::{Note, NoteError, NoteSignature};
 use tlog_checkpoint::CheckpointText;
 use tlog_core::Hash;
 use tlog_witness::{
@@ -384,9 +384,7 @@ impl MirrorState {
             );
         }
         let response = serialize_add_checkpoint_response(&signatures);
-        let mut signatures_with_checkpoint = note.signatures().to_vec();
-        signatures_with_checkpoint.extend(signatures);
-        note = Note::new(note.text(), &signatures_with_checkpoint)
+        note = append_cosignatures(&note, &signatures)
             .map_err(|error| Error::from(format!("build witness checkpoint: {error:?}")))?;
         Ok((note.to_bytes(), response))
     }
@@ -522,6 +520,28 @@ impl MirrorState {
     }
 }
 
+/// Append our cosignatures to `note`, dropping any existing line for the same
+/// key. Pending notes written before add-checkpoint dropped unverified lines
+/// can carry a forged line under our own key, and publishing it next to the
+/// real one makes the whole note fail verification under that key.
+pub(crate) fn append_cosignatures(
+    note: &Note,
+    cosignatures: &[NoteSignature],
+) -> std::result::Result<Note, NoteError> {
+    let mut signatures: Vec<NoteSignature> = note
+        .signatures()
+        .iter()
+        .filter(|existing| {
+            !cosignatures
+                .iter()
+                .any(|ours| ours.name() == existing.name() && ours.id() == existing.id())
+        })
+        .cloned()
+        .collect();
+    signatures.extend_from_slice(cosignatures);
+    Note::new(note.text(), &signatures)
+}
+
 fn update_request_hash(body: &UpdatePendingRequest) -> Hash {
     let mut digest = Sha256::new();
     digest.update(b"mirror-worker update-pending v1\0");
@@ -588,11 +608,35 @@ mod tests {
         finish_publication,
     };
     use generic_log_worker::{ObjectBackend, log_ops::UploadOptions};
+    use signed_note::{KeyName, Note, NoteSignature};
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
     };
     use tlog_core::{HASH_SIZE, Hash};
+
+    /// A pending note stored before add-checkpoint dropped unverified lines
+    /// can still hold a forged line under our own key. Our cosignature must
+    /// replace it, since a published note with both fails verification.
+    #[test]
+    fn append_cosignatures_replaces_existing_line_for_same_key() {
+        let sig = |name: &str, id: u32, byte: u8| {
+            NoteSignature::new(KeyName::new(name.to_owned()).unwrap(), id, vec![byte; 64])
+        };
+        let note = Note::new(
+            b"log.example\n1\n47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n",
+            &[sig("witness.example", 7, 0), sig("log.example", 1, 1)],
+        )
+        .unwrap();
+
+        let cosigned = super::append_cosignatures(&note, &[sig("witness.example", 7, 2)]).unwrap();
+
+        assert_eq!(cosigned.text(), note.text());
+        assert_eq!(
+            cosigned.signatures(),
+            [sig("log.example", 1, 1), sig("witness.example", 7, 2)]
+        );
+    }
 
     #[test]
     fn pending_checkpoint_json_format() {
