@@ -170,7 +170,7 @@ impl NoteVerifier for CosignatureV1NoteVerifier {
         let ts = sig
             .read_u64::<BigEndian>()
             .map_err(|_| NoteError::Timestamp)?;
-        Ok(Some(ts * 1000))
+        Ok(Some(ts.checked_mul(1000).ok_or(NoteError::Timestamp)?))
     }
 }
 
