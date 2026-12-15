@@ -195,17 +195,24 @@ The mirror Durable Objects and hourly registry job send invocation counts,
 latencies, errors, and buffered logs through the optional `WSHIM_SOCKET` /
 `WSHIM_TOKEN` bindings. The `MirrorState` DO reports
 `mirror_last_publication_timestamp_seconds{origin,role}` on successful checkpoint
-publication. The cleaner alarm reports `mirror_cleaner_backlog_leaves{origin}`; registry
-reads and syncs report `mirror_registry_last_sync_timestamp_seconds`.
-`origin` is the SHA-256 origin hash used in the monitoring URL. Publication
-and registry-sync timestamps are absent until the first successful operation.
+publication and `mirror_tree_size_leaves{origin,stage}` (`pending`, `next_entry`,
+`committed`). The cleaner alarm reports `mirror_cleaner_backlog_leaves{origin}`;
+registry reads and syncs report `mirror_registry_last_sync_timestamp_seconds`.
+`origin` is the SHA-256 origin hash used in the monitoring URL. Publication,
+tree-size, and registry-sync metrics are absent until the first successful
+operation; mirror-only stages (`next_entry`, `committed`) are omitted when the
+mirror role is disabled.
 
 Publication timestamps are emitted only after the existing checkpoint writes
 succeed; the Worker does not persist monitoring timestamps. Registry-sync time
-is emitted when synchronization succeeds. Frontier and gap gauges are deferred:
-sampling state on `/get-state` alone would leave stale values when no read occurs.
-Without a separate progress source, there are no missing-origin or
-stalled-progress alerts.
+is emitted when synchronization succeeds. Tree-size gauges are emitted together
+for all enabled stages on `MirrorState` transitions (`/update-pending`,
+`/advance-next-entry`, `/commit`) and `/get-state` reads so catchup lag
+(`pending - committed` and `pending - next_entry`) can be computed in queries
+without cross-scrape skew. They are event-driven, so use the metrics backend's
+retained history for the last observed value rather than interpreting a missing
+recent sample as zero. Without a separate progress source, there are no
+missing-origin or stalled-progress alerts.
 The cleaner backlog is emitted on successful cleaner alarm wakes (one hour by
 default). Publication timestamps are events: use the metrics backend's retained
 history to obtain the last value, and do not interpret a missing recent sample
