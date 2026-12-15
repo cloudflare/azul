@@ -256,6 +256,7 @@ impl MirrorState {
         match (req.method(), path.as_str()) {
             (Method::Post, "/get-state") => {
                 let snapshot = self.read_snapshot().await?;
+                self.record_tree_state(&snapshot, obs);
                 Response::from_json(&snapshot)
             }
             (Method::Post, "/commit") => {
@@ -264,7 +265,7 @@ impl MirrorState {
             }
             (Method::Post, "/advance-next-entry") => {
                 let body: AdvanceNextEntryRequest = req.json().await?;
-                self.advance_next_entry(body).await
+                self.advance_next_entry(body, obs).await
             }
             (Method::Post, "/update-pending") => {
                 let body: UpdatePendingRequest = req.json().await?;
@@ -298,6 +299,7 @@ impl MirrorState {
             && !checkpoint.witness_response_bytes.is_empty()
             && checkpoint.update_request_hash == request_hash
         {
+            self.observe_tree_state_best_effort(obs).await;
             return Response::from_json(&UpdatePendingResponse {
                 witness_response_bytes: checkpoint.witness_response_bytes.clone(),
             });
@@ -361,9 +363,13 @@ impl MirrorState {
             update_request_hash: request_hash,
         };
         self.state.storage().put(PENDING_KEY, &new_state).await?;
-        if CONFIG.witness_enabled() {
-            self.publish_witness_checkpoint(&mut new_state, obs).await?;
+        if CONFIG.witness_enabled()
+            && let Err(err) = self.publish_witness_checkpoint(&mut new_state, obs).await
+        {
+            self.observe_tree_state_best_effort(obs).await;
+            return Err(err);
         }
+        self.observe_tree_state_best_effort(obs).await;
         Response::from_json(&UpdatePendingResponse {
             witness_response_bytes,
         })
@@ -437,6 +443,7 @@ impl MirrorState {
 
         let snapshot = self.read_snapshot().await?;
         if body.size > snapshot.next_entry.size {
+            obs.tree_state(&origin, &snapshot, CONFIG.mirror_enabled());
             return Response::error(
                 format!(
                     "commit beyond persisted-entry frontier: requested size {} > next_entry size {}",
@@ -448,12 +455,14 @@ impl MirrorState {
         if let Some(committed) = snapshot.committed.as_ref()
             && body.size < committed.size
         {
+            obs.tree_state(&origin, &snapshot, CONFIG.mirror_enabled());
             return Response::from_json(committed);
         }
         if let Some(committed) = snapshot.committed.as_ref()
             && body.size == committed.size
             && body.hash != committed.hash
         {
+            obs.tree_state(&origin, &snapshot, CONFIG.mirror_enabled());
             return Response::error("commit hash differs at the committed size", 400);
         }
 
@@ -468,6 +477,7 @@ impl MirrorState {
             .await?;
         finish_publication(&bucket, &new_committed, &storage).await?;
         obs.publication(&origin, "mirror");
+        self.observe_tree_state_best_effort(obs).await;
 
         Response::from_json(&new_committed)
     }
@@ -479,12 +489,17 @@ impl MirrorState {
     ///   * `size <= next_entry.size`: a concurrent `add-entries` already
     ///     reached here; return the current frontier without rewinding.
     ///   * otherwise: advance to `(size, hash)`.
-    async fn advance_next_entry(&self, body: AdvanceNextEntryRequest) -> Result<Response> {
-        let snapshot = self.read_snapshot().await?;
+    async fn advance_next_entry(
+        &self,
+        body: AdvanceNextEntryRequest,
+        obs: &crate::observability::InvocationMetrics,
+    ) -> Result<Response> {
+        let mut snapshot = self.read_snapshot().await?;
         let Some(pending) = snapshot.pending.as_ref() else {
             return Response::error("advance without a pending checkpoint", 400);
         };
         if body.size > pending.size {
+            self.record_tree_state(&snapshot, obs);
             return Response::error(
                 format!(
                     "advance beyond pending: requested size {} > pending size {}",
@@ -494,6 +509,7 @@ impl MirrorState {
             );
         }
         if body.size <= snapshot.next_entry.size {
+            self.record_tree_state(&snapshot, obs);
             return Response::from_json(&snapshot.next_entry);
         }
         let new_next = NextEntry {
@@ -501,7 +517,9 @@ impl MirrorState {
             hash: body.hash,
         };
         self.state.storage().put(NEXT_ENTRY_KEY, &new_next).await?;
-        Response::from_json(&new_next)
+        snapshot.next_entry = new_next;
+        self.record_tree_state(&snapshot, obs);
+        Response::from_json(&snapshot.next_entry)
     }
 
     /// Read `pending`, `committed`, and `next_entry` from DO storage.
@@ -517,6 +535,40 @@ impl MirrorState {
             committed,
             next_entry,
         })
+    }
+
+    fn record_tree_state(
+        &self,
+        snapshot: &MirrorStateSnapshot,
+        obs: &crate::observability::InvocationMetrics,
+    ) {
+        if let Some(origin) = self.state.id().name() {
+            obs.tree_state(&origin, snapshot, CONFIG.mirror_enabled());
+        }
+    }
+
+    /// Re-read durable state after an operation that may have awaited R2, so
+    /// gauges reflect concurrent updates without failing a committed RPC.
+    async fn observe_tree_state_best_effort(&self, obs: &crate::observability::InvocationMetrics) {
+        let Some(origin) = self.state.id().name() else {
+            return;
+        };
+        let snapshot = if CONFIG.mirror_enabled() {
+            self.read_snapshot().await
+        } else {
+            self.state
+                .storage()
+                .get::<PendingCheckpoint>(PENDING_KEY)
+                .await
+                .map(|pending| MirrorStateSnapshot {
+                    pending,
+                    ..MirrorStateSnapshot::default()
+                })
+        };
+        match snapshot {
+            Ok(snapshot) => obs.tree_state(&origin, &snapshot, CONFIG.mirror_enabled()),
+            Err(err) => log::warn!("mirror state: failed to read snapshot for metrics: {err}"),
+        }
     }
 }
 

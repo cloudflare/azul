@@ -16,7 +16,24 @@ use prometheus::{
 };
 use worker::{Env, Response, State};
 
-use crate::storage::origin_hash;
+use crate::{mirror_state_do::MirrorStateSnapshot, storage::origin_hash};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TreeStage {
+    Pending,
+    NextEntry,
+    Committed,
+}
+
+impl TreeStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::NextEntry => "next_entry",
+            Self::Committed => "committed",
+        }
+    }
+}
 
 pub(crate) struct InvocationMetrics {
     registry: Registry,
@@ -25,6 +42,7 @@ pub(crate) struct InvocationMetrics {
     errors: CounterVec,
     publication: GaugeVec,
     witness_failures: GaugeVec,
+    tree_size: GaugeVec,
     cleaner_backlog: GaugeVec,
     registry_sync: GaugeVec,
     component: &'static str,
@@ -35,6 +53,10 @@ pub(crate) struct InvocationMetrics {
 
 impl InvocationMetrics {
     pub(crate) fn new(component: &'static str, operation: &'static str) -> Self {
+        Self::with_started(component, operation, now_millis())
+    }
+
+    fn with_started(component: &'static str, operation: &'static str, started: u64) -> Self {
         let registry = metrics::registry();
         let requests = register_counter_vec_with_registry!(
             "mirror_invocations_total",
@@ -72,6 +94,13 @@ impl InvocationMetrics {
             &registry,
         )
         .unwrap();
+        let tree_size = register_gauge_vec_with_registry!(
+            "mirror_tree_size_leaves",
+            "Observed tree size in leaves by origin and MirrorState stage (pending, next_entry, committed).",
+            &["origin", "stage"],
+            &registry,
+        )
+        .unwrap();
         let cleaner_backlog = register_gauge_vec_with_registry!(
             "mirror_cleaner_backlog_leaves",
             "Committed entries awaiting partial-tile cleanup, by origin.",
@@ -93,11 +122,12 @@ impl InvocationMetrics {
             errors,
             publication,
             witness_failures,
+            tree_size,
             cleaner_backlog,
             registry_sync,
             component,
             operation,
-            started: now_millis(),
+            started,
             degraded: Cell::new(false),
         }
     }
@@ -165,6 +195,33 @@ impl InvocationMetrics {
             .set(as_f64(committed.saturating_sub(cleaned)));
     }
 
+    pub(crate) fn tree_state(
+        &self,
+        origin: &str,
+        snapshot: &MirrorStateSnapshot,
+        mirror_enabled: bool,
+    ) {
+        let Some(pending) = snapshot.pending.as_ref() else {
+            return;
+        };
+        let hashed_origin = origin_hash(origin);
+        self.tree_size
+            .with_label_values(&[&hashed_origin, TreeStage::Pending.as_str()])
+            .set(as_f64(pending.size));
+        if mirror_enabled {
+            let committed_size = snapshot
+                .committed
+                .as_ref()
+                .map_or(0, |committed| committed.size);
+            self.tree_size
+                .with_label_values(&[&hashed_origin, TreeStage::NextEntry.as_str()])
+                .set(as_f64(snapshot.next_entry.size));
+            self.tree_size
+                .with_label_values(&[&hashed_origin, TreeStage::Committed.as_str()])
+                .set(as_f64(committed_size));
+        }
+    }
+
     pub(crate) fn registry_sync(&self) {
         self.registry_sync
             .with_label_values(&["cosigner_registry"])
@@ -191,4 +248,173 @@ impl InvocationMetrics {
 #[allow(clippy::cast_precision_loss)]
 fn as_f64(value: u64) -> f64 {
     value as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InvocationMetrics;
+    use crate::{
+        mirror_state_do::{CommittedCheckpoint, MirrorStateSnapshot, NextEntry, PendingCheckpoint},
+        storage::origin_hash,
+    };
+    use prometheus::proto::MetricFamily;
+    use tlog_core::Hash;
+
+    fn sample_value(
+        families: &[MetricFamily],
+        metric_name: &str,
+        expected_labels: &[(&str, &str)],
+    ) -> Option<f64> {
+        let family = families.iter().find(|f| f.name() == metric_name)?;
+        family.get_metric().iter().find_map(|metric| {
+            let matches = expected_labels.iter().all(|(name, value)| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == *name && label.value() == *value)
+            });
+            if !matches {
+                return None;
+            }
+            metric.gauge.as_ref().map(prometheus::proto::Gauge::value)
+        })
+    }
+
+    fn snapshot(
+        pending: Option<u64>,
+        next_entry: u64,
+        committed: Option<u64>,
+    ) -> MirrorStateSnapshot {
+        MirrorStateSnapshot {
+            pending: pending.map(|size| PendingCheckpoint {
+                size,
+                ..PendingCheckpoint::default()
+            }),
+            next_entry: NextEntry {
+                size: next_entry,
+                hash: Hash::default(),
+            },
+            committed: committed.map(|size| CommittedCheckpoint {
+                size,
+                hash: Hash::default(),
+                checkpoint_note_bytes: Vec::new(),
+                signed_note_bytes: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn tree_state_omits_metrics_without_pending_checkpoint() {
+        let obs = InvocationMetrics::with_started("mirror_state", "get_state", 0);
+        obs.tree_state("example.com/log", &MirrorStateSnapshot::default(), true);
+        let families = obs.registry.gather();
+        assert!(
+            families
+                .iter()
+                .all(|f| f.name() != "mirror_tree_size_leaves"),
+            "no tree-size metrics should be emitted before first pending checkpoint"
+        );
+    }
+
+    #[test]
+    fn tree_state_emits_all_stages_in_mirror_mode() {
+        let origin = "example.com/log";
+        let hashed = origin_hash(origin);
+        let obs = InvocationMetrics::with_started("mirror_state", "commit", 0);
+        obs.tree_state(origin, &snapshot(Some(1_000), 400, None), true);
+        let families = obs.registry.gather();
+
+        assert_eq!(
+            sample_value(
+                &families,
+                "mirror_tree_size_leaves",
+                &[("origin", &hashed), ("stage", "pending")]
+            ),
+            Some(1_000.0)
+        );
+        assert_eq!(
+            sample_value(
+                &families,
+                "mirror_tree_size_leaves",
+                &[("origin", &hashed), ("stage", "next_entry")]
+            ),
+            Some(400.0)
+        );
+        assert_eq!(
+            sample_value(
+                &families,
+                "mirror_tree_size_leaves",
+                &[("origin", &hashed), ("stage", "committed")]
+            ),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn tree_state_emits_caught_up_and_empty_tree_sizes() {
+        let origin = "example.com/log";
+        let hashed = origin_hash(origin);
+
+        let caught_up = InvocationMetrics::with_started("mirror_state", "commit", 0);
+        caught_up.tree_state(origin, &snapshot(Some(512), 512, Some(512)), true);
+        let families = caught_up.registry.gather();
+        for stage in ["pending", "next_entry", "committed"] {
+            assert_eq!(
+                sample_value(
+                    &families,
+                    "mirror_tree_size_leaves",
+                    &[("origin", &hashed), ("stage", stage)]
+                ),
+                Some(512.0)
+            );
+        }
+
+        let empty_tree = InvocationMetrics::with_started("mirror_state", "update_pending", 0);
+        empty_tree.tree_state(origin, &snapshot(Some(0), 0, None), true);
+        let families = empty_tree.registry.gather();
+        for stage in ["pending", "next_entry", "committed"] {
+            assert_eq!(
+                sample_value(
+                    &families,
+                    "mirror_tree_size_leaves",
+                    &[("origin", &hashed), ("stage", stage)]
+                ),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn tree_state_witness_only_emits_pending_only() {
+        let origin = "example.com/log";
+        let hashed = origin_hash(origin);
+        let obs = InvocationMetrics::with_started("mirror_state", "update_pending", 0);
+        obs.tree_state(origin, &snapshot(Some(250), 0, None), false);
+        let families = obs.registry.gather();
+
+        assert_eq!(
+            sample_value(
+                &families,
+                "mirror_tree_size_leaves",
+                &[("origin", &hashed), ("stage", "pending")]
+            ),
+            Some(250.0)
+        );
+        assert_eq!(
+            sample_value(
+                &families,
+                "mirror_tree_size_leaves",
+                &[("origin", &hashed), ("stage", "next_entry")]
+            ),
+            None
+        );
+        assert_eq!(
+            sample_value(
+                &families,
+                "mirror_tree_size_leaves",
+                &[("origin", &hashed), ("stage", "committed")]
+            ),
+            None
+        );
+    }
 }

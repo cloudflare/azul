@@ -120,8 +120,13 @@ impl AppConfig {
     }
 
     #[must_use]
+    pub const fn mirror_enabled(&self) -> bool {
+        self.mirror.is_some()
+    }
+
+    #[must_use]
     pub const fn mode(&self) -> &'static str {
-        match (self.witness_enabled(), self.mirror.is_some()) {
+        match (self.witness_enabled(), self.mirror_enabled()) {
             (true, true) => "witness-and-mirror",
             (true, false) => "witness",
             (false, true) => "mirror",
