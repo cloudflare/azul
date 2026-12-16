@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_with::{base64::Base64, serde_as};
 use sha2::{Digest as _, Sha256};
 use signed_note::{KeyName, Note, NoteSignature, VerifierList};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -730,6 +730,7 @@ struct PublicKeyMetadata {
 struct LogMetadata {
     description: Option<String>,
     origin: String,
+    origin_hash: String,
     checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
@@ -737,6 +738,7 @@ struct LogMetadata {
 struct IssuerMetadata {
     description: Option<String>,
     origins: Vec<String>,
+    origin_hashes: BTreeMap<String, String>,
     checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
@@ -827,6 +829,12 @@ async fn tlog_mirror_end_to_end() {
         .iter()
         .find(|l| l.origin == LOG_ORIGIN)
         .unwrap_or_else(|| panic!("metadata does not list {LOG_ORIGIN}"));
+    for log in &meta.logs {
+        assert_eq!(
+            log.origin_hash,
+            hex::encode(Sha256::digest(log.origin.as_bytes()))
+        );
+    }
     assert!(log_meta.description.is_some());
     assert_eq!(log_meta.checkpoint_signers.len(), 1);
     assert_eq!(log_meta.checkpoint_signers[0].name, LOG_KEY_NAME);
@@ -852,6 +860,13 @@ async fn tlog_mirror_end_to_end() {
         dynamic_meta.origins,
         [1, 2, 3, 4].map(|number| format!("{DYNAMIC_LOG_KEY_NAME}.0.{number}"))
     );
+    assert_eq!(dynamic_meta.origin_hashes.len(), dynamic_meta.origins.len());
+    for origin in &dynamic_meta.origins {
+        assert_eq!(
+            dynamic_meta.origin_hashes[origin],
+            hex::encode(Sha256::digest(origin.as_bytes()))
+        );
+    }
     assert_eq!(dynamic_meta.checkpoint_signers.len(), 1);
     assert_eq!(
         dynamic_meta.checkpoint_signers[0].name,

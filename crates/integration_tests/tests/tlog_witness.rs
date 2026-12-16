@@ -208,6 +208,7 @@ struct MetadataResponse {
 struct LogMetadata {
     description: Option<String>,
     origin: String,
+    origin_hash: String,
     checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
@@ -423,6 +424,10 @@ async fn tlog_witness_end_to_end() {
         .find(|l| l.origin == LOG_ORIGIN)
         .unwrap_or_else(|| panic!("metadata does not list the {LOG_ORIGIN} origin"));
     assert!(log.description.is_some());
+    assert_eq!(
+        log.origin_hash,
+        hex::encode(Sha256::digest(LOG_ORIGIN.as_bytes()))
+    );
     assert_eq!(log.checkpoint_signers.len(), 1);
     assert_eq!(log.checkpoint_signers[0].name, LOG_ORIGIN);
     assert_eq!(log.checkpoint_signers[0].algorithm, "ed25519");

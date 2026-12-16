@@ -110,14 +110,15 @@ fn load_bound_origin_bucket(env: &Env, binding: &str, origin: &str) -> Result<Or
 mod tests {
     use super::origin_hash;
 
-    /// Pin the origin-hash construction against a known SHA-256 vector so
-    /// the storage prefix (and, later, the monitoring URL path) can't
-    /// drift. `echo -n "example.com/log1" | sha256sum`.
     #[test]
-    fn origin_hash_matches_known_vector() {
+    fn origin_hash_matches_known_vectors() {
         assert_eq!(
             origin_hash("example.com/log1"),
             "82df480cc8e80fed3584d9ac8520c582266fcefbb4257d4c758a0efa6bad9c95"
+        );
+        assert_eq!(
+            origin_hash("oid/1.3.6.1.4.1.44947.6.2.0.1"),
+            "200996b68b93f3556c438fbc425237425eea773cec6ffa9143a229eb4da3d4ff"
         );
     }
 }

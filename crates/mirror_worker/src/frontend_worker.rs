@@ -10,6 +10,7 @@ use crate::{
     cosigner_registry_do::{RegistryLog, log_verifiers, merged_registry_logs, registry_record},
     load_mirror_signers, load_witness_signers,
     mirror_state_do::{PendingCheckpoint, UpdatePendingRequest, UpdatePendingResponse, state_stub},
+    storage::origin_hash,
 };
 use axum::{
     Json, Router,
@@ -208,6 +209,7 @@ struct LogMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     origin: String,
+    origin_hash: String,
     checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
@@ -216,6 +218,7 @@ struct IssuerMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     origins: Vec<String>,
+    origin_hashes: BTreeMap<String, String>,
     checkpoint_signers: [CheckpointSignerMetadata; 1],
 }
 
@@ -235,6 +238,7 @@ fn metadata_logs() -> Vec<LogMetadata> {
         .map(|(origin, log)| LogMetadata {
             description: log.description.clone(),
             origin: origin.as_str().to_owned(),
+            origin_hash: origin_hash(origin.as_str()),
             checkpoint_signers: log
                 .checkpoint_signers
                 .iter()
@@ -258,12 +262,16 @@ fn metadata_issuers(logs: Vec<RegistryLog>) -> Vec<IssuerMetadata> {
             .or_insert_with(|| IssuerMetadata {
                 description: log.description,
                 origins: Vec::new(),
+                origin_hashes: BTreeMap::new(),
                 checkpoint_signers: [CheckpointSignerMetadata {
                     name: log.signer_name,
                     algorithm: "subtree/v1",
                     public_key: log.public_key,
                 }],
             });
+        issuer
+            .origin_hashes
+            .insert(log.origin.clone(), origin_hash(&log.origin));
         issuer.origins.push(log.origin);
     }
     issuers
@@ -538,7 +546,8 @@ fn tlog_size_conflict(size: u64) -> axum::response::Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{RegistryLog, add_accept_encoding, metadata_issuers};
+    use super::{RegistryLog, add_accept_encoding, metadata_issuers, metadata_logs};
+    use crate::storage::origin_hash;
     use axum::http::header::ACCEPT_ENCODING;
 
     fn issuer_log(signer_name: &str, number: u8) -> RegistryLog {
@@ -548,6 +557,15 @@ mod tests {
             signer_name: signer_name.to_owned(),
             public_key: vec![1, 2, 3],
             realm: None,
+        }
+    }
+
+    #[test]
+    fn metadata_logs_include_origin_hashes() {
+        let logs = metadata_logs();
+        assert!(!logs.is_empty());
+        for log in logs {
+            assert_eq!(log.origin_hash, origin_hash(&log.origin));
         }
     }
 
@@ -570,6 +588,12 @@ mod tests {
         );
         assert_eq!(issuers[1].checkpoint_signers[0].name, second);
         assert_eq!(issuers[1].origins, [format!("{second}.0.2")]);
+        for issuer in &issuers {
+            assert_eq!(issuer.origin_hashes.len(), issuer.origins.len());
+            for origin in &issuer.origins {
+                assert_eq!(issuer.origin_hashes[origin], origin_hash(origin));
+            }
+        }
     }
 
     #[test]
