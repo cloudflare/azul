@@ -51,8 +51,7 @@ const STEP: u64 = TlogTile::FULL_WIDTH as u64;
 /// size have had their partial tiles cleaned.
 const CLEANED_SIZE_KEY: &str = "cleaned_size";
 
-/// DO-storage key for the last-observed `committed.size`, so a restart
-/// with a backlog resumes cleaning without the cross-DO read.
+/// DO-storage key for the last-observed `committed.size`.
 const COMMITTED_SIZE_KEY: &str = "committed_size";
 
 /// A full tile whose existence authorizes cleaning the now-orphaned partials
@@ -291,12 +290,11 @@ impl MirrorCleaner {
     /// Clean orphaned partials below `committed.size`, stopping there or
     /// at the subrequest budget, and checkpoint progress.
     async fn clean(&self, served: &Served, req_budget: &SubrequestBudget) -> Result<()> {
-        // Refresh the ceiling once cleaning has caught up to the
-        // last-seen value.
-        if *self.committed_size.borrow() < *self.cleaned_size.borrow() + STEP {
-            let committed = self.committed_size(&served.origin, req_budget).await?;
-            *self.committed_size.borrow_mut() = committed;
+        // Include new commits in the backlog even while catching up.
+        let committed = self.committed_size(&served.origin, req_budget).await?;
+        if committed != *self.committed_size.borrow() {
             self.storage().put(COMMITTED_SIZE_KEY, committed).await?;
+            *self.committed_size.borrow_mut() = committed;
         }
 
         // Reserve one subrequest for the final delete.
@@ -309,7 +307,7 @@ impl MirrorCleaner {
         // `committed.size`, which spares the block holding a mid-tile
         // `committed.size` and the narrow partials `ensure_cut_tiles`
         // wrote there for the served checkpoint.
-        while pending_cleaned + STEP <= *self.committed_size.borrow() {
+        while pending_cleaned + STEP <= committed {
             match self
                 .clean_range(served, pending_cleaned, &mut batch, req_budget)
                 .await
