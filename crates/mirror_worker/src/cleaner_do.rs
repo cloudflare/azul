@@ -10,7 +10,7 @@
 //!
 //! One instance per configured origin (keyed by origin string, like
 //! `MirrorState`). A self-perpetuating alarm, first armed when the
-//! `add-entries` handler [kicks](kick) it after a commit, wakes every
+//! `add-entries` handler [kicks](kick) it after a commit, normally wakes every
 //! `clean_interval_secs` and, for every full tile below the mirror
 //! checkpoint size not yet cleaned, batch-deletes that tile's `.p/`
 //! partials (plus the entry-bundle partials for a level-0 tile). A
@@ -18,7 +18,7 @@
 //! partial is never removed before its replacement lands. Progress
 //! (`cleaned_size`) is checkpointed after each deletion and each wake is
 //! bounded by the Workers subrequest limit, resuming where the last left
-//! off.
+//! off. When the budget runs out, the next delay is capped at one minute.
 
 use std::{cell::RefCell, time::Duration};
 
@@ -53,6 +53,16 @@ const CLEANED_SIZE_KEY: &str = "cleaned_size";
 
 /// DO-storage key for the last-observed `committed.size`.
 const COMMITTED_SIZE_KEY: &str = "committed_size";
+
+/// Maximum delay before resuming after a cleaning run stops on the
+/// subrequest budget. Keeps catch-up moving faster than the default
+/// hourly `clean_interval_secs` while pacing R2 operations.
+const BUDGET_EXHAUSTED_REARM_INTERVAL: Duration = Duration::from_secs(60);
+
+enum CleanOutcome {
+    Complete,
+    BudgetReached,
+}
 
 /// A full tile whose existence authorizes cleaning the now-orphaned partials
 /// listed under [`Self::partial_prefixes`].
@@ -231,21 +241,28 @@ impl MirrorCleaner {
         // Reschedule first so the loop continues even if cleaning fails.
         let interval = Self::clean_interval()?;
         self.ensure_alarm_exists(interval).await?;
-        if let Err(e) = self.clean(served, req_budget).await {
-            log::warn!("mirror cleaner [{}]: clean failed: {e}", served.origin);
-            obs.degraded("clean");
-        } else {
-            log::info!(
-                "mirror cleaner [{}]: cleaned_size={} committed_size={}",
-                served.origin,
-                self.cleaned_size.borrow(),
-                self.committed_size.borrow(),
-            );
-            obs.cleaner_backlog(
-                &served.origin,
-                *self.cleaned_size.borrow(),
-                *self.committed_size.borrow(),
-            );
+        match self.clean(served, req_budget).await {
+            Err(e) => {
+                log::warn!("mirror cleaner [{}]: clean failed: {e}", served.origin);
+                obs.degraded("clean");
+            }
+            Ok(outcome) => {
+                if let CleanOutcome::BudgetReached = outcome {
+                    let delay = interval.min(BUDGET_EXHAUSTED_REARM_INTERVAL);
+                    self.storage().set_alarm(delay).await?;
+                }
+                log::info!(
+                    "mirror cleaner [{}]: cleaned_size={} committed_size={}",
+                    served.origin,
+                    self.cleaned_size.borrow(),
+                    self.committed_size.borrow(),
+                );
+                obs.cleaner_backlog(
+                    &served.origin,
+                    *self.cleaned_size.borrow(),
+                    *self.committed_size.borrow(),
+                );
+            }
         }
         Response::ok("mirror cleaner alarm done")
     }
@@ -289,7 +306,7 @@ impl MirrorCleaner {
 
     /// Clean orphaned partials below `committed.size`, stopping there or
     /// at the subrequest budget, and checkpoint progress.
-    async fn clean(&self, served: &Served, req_budget: &SubrequestBudget) -> Result<()> {
+    async fn clean(&self, served: &Served, req_budget: &SubrequestBudget) -> Result<CleanOutcome> {
         // Include new commits in the backlog even while catching up.
         let committed = self.committed_size(&served.origin, req_budget).await?;
         if committed != *self.committed_size.borrow() {
@@ -302,7 +319,7 @@ impl MirrorCleaner {
 
         let mut pending_cleaned = *self.cleaned_size.borrow();
         let mut batch: Vec<String> = Vec::with_capacity(MAX_DELETE_BATCH);
-        let mut failure = None;
+        let mut outcome = Ok(CleanOutcome::Complete);
         // A block is eligible only once it lies wholly below
         // `committed.size`, which spares the block holding a mid-tile
         // `committed.size` and the narrow partials `ensure_cut_tiles`
@@ -318,10 +335,11 @@ impl MirrorCleaner {
                         "mirror cleaner [{}]: subrequest budget reached",
                         served.origin
                     );
+                    outcome = Ok(CleanOutcome::BudgetReached);
                     break;
                 }
                 Err(CleanRangeError::Failure(error)) => {
-                    failure = Some(error);
+                    outcome = Err(error);
                     break;
                 }
             }
@@ -334,7 +352,7 @@ impl MirrorCleaner {
         self.storage()
             .put(CLEANED_SIZE_KEY, pending_cleaned)
             .await?;
-        failure.map_or(Ok(()), Err)
+        outcome
     }
 
     /// Enqueue for deletion the orphaned partials completed by the range
