@@ -230,14 +230,8 @@ impl MirrorCleaner {
             self.initialize().await?;
         }
         // Reschedule first so the loop continues even if cleaning fails.
-        let clean_interval_secs = CONFIG
-            .mirror
-            .as_ref()
-            .ok_or_else(|| Error::from("mirror cleaner requires mirror configuration"))?
-            .clean_interval_secs();
-        self.storage()
-            .set_alarm(Duration::from_secs(clean_interval_secs))
-            .await?;
+        let interval = Self::clean_interval()?;
+        self.ensure_alarm_exists(interval).await?;
         if let Err(e) = self.clean(served, req_budget).await {
             log::warn!("mirror cleaner [{}]: clean failed: {e}", served.origin);
             obs.degraded("clean");
@@ -263,17 +257,27 @@ impl MirrorCleaner {
         self.state.storage()
     }
 
-    /// Start the alarm loop and load any checkpointed progress.
-    async fn initialize(&self) -> Result<()> {
-        // OK if an alarm is already set; this guarantees one exists.
+    fn clean_interval() -> Result<Duration> {
         let clean_interval_secs = CONFIG
             .mirror
             .as_ref()
             .ok_or_else(|| Error::from("mirror cleaner requires mirror configuration"))?
             .clean_interval_secs();
-        self.storage()
-            .set_alarm(Duration::from_secs(clean_interval_secs))
-            .await?;
+        Ok(Duration::from_secs(clean_interval_secs))
+    }
+
+    /// Schedule an alarm for `interval` from now if none is currently pending.
+    async fn ensure_alarm_exists(&self, interval: Duration) -> Result<()> {
+        if self.storage().get_alarm().await?.is_none() {
+            self.storage().set_alarm(interval).await?;
+        }
+        Ok(())
+    }
+
+    /// Ensure the alarm loop is armed without disturbing a pending alarm,
+    /// and load any checkpointed progress.
+    async fn initialize(&self) -> Result<()> {
+        self.ensure_alarm_exists(Self::clean_interval()?).await?;
         if let Some(cleaned) = self.storage().get::<u64>(CLEANED_SIZE_KEY).await? {
             *self.cleaned_size.borrow_mut() = cleaned;
         }
