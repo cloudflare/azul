@@ -215,8 +215,10 @@ without cross-scrape skew. They are event-driven, so use the metrics backend's
 retained history for the last observed value rather than interpreting a missing
 recent sample as zero. Without a separate progress source, there are no
 missing-origin or stalled-progress alerts.
-The cleaner backlog is emitted on successful cleaner alarm wakes (one hour by
-default). Publication timestamps are events: use the metrics backend's retained
+The cleaner reports backlog against the latest committed size on each successful
+alarm wake. The default interval is one hour. When the cleaner exhausts its
+subrequest budget, it caps the next delay at one minute.
+Publication timestamps are events: use the metrics backend's retained
 history to obtain the last value, and do not interpret a missing recent sample
 as no publication.
 Missing cleaner samples do not imply zero backlog. The cleaner reserves two of
