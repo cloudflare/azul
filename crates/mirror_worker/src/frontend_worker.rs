@@ -219,7 +219,7 @@ struct IssuerMetadata {
     description: Option<String>,
     origins: Vec<String>,
     origin_hashes: BTreeMap<String, String>,
-    checkpoint_signers: [CheckpointSignerMetadata; 1],
+    checkpoint_signers: Vec<CheckpointSignerMetadata>,
 }
 
 #[serde_as]
@@ -260,19 +260,29 @@ fn metadata_issuers(logs: Vec<RegistryLog>) -> Vec<IssuerMetadata> {
         let issuer = issuers
             .entry(log.signer_name.clone())
             .or_insert_with(|| IssuerMetadata {
-                description: log.description,
+                description: log.description.clone(),
                 origins: Vec::new(),
                 origin_hashes: BTreeMap::new(),
-                checkpoint_signers: [CheckpointSignerMetadata {
-                    name: log.signer_name,
-                    algorithm: "subtree/v1",
-                    public_key: log.public_key,
-                }],
+                checkpoint_signers: Vec::new(),
             });
-        issuer
+        if issuer
             .origin_hashes
-            .insert(log.origin.clone(), origin_hash(&log.origin));
-        issuer.origins.push(log.origin);
+            .insert(log.origin.clone(), origin_hash(&log.origin))
+            .is_none()
+        {
+            issuer.origins.push(log.origin);
+        }
+        if !issuer
+            .checkpoint_signers
+            .iter()
+            .any(|signer| signer.public_key == log.public_key)
+        {
+            issuer.checkpoint_signers.push(CheckpointSignerMetadata {
+                name: log.signer_name,
+                algorithm: "subtree/v1",
+                public_key: log.public_key,
+            });
+        }
     }
     issuers
         .into_values()

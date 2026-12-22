@@ -858,7 +858,7 @@ async fn tlog_mirror_end_to_end() {
     );
     assert_eq!(
         dynamic_meta.origins,
-        [1, 2, 3, 4].map(|number| format!("{DYNAMIC_LOG_KEY_NAME}.0.{number}"))
+        [1, 2, 3, 4, 5].map(|number| format!("{DYNAMIC_LOG_KEY_NAME}.0.{number}"))
     );
     assert_eq!(dynamic_meta.origin_hashes.len(), dynamic_meta.origins.len());
     for origin in &dynamic_meta.origins {
@@ -948,14 +948,17 @@ async fn tlog_mirror_end_to_end() {
     registry_fixture.set_mode(RegistryFixtureMode::EmptyV2);
     trigger_scheduled_sync().await;
     assert!(
-        fetch_metadata().await.issuers.is_empty(),
-        "empty v2 registry must remove the dynamic issuer",
+        fetch_metadata().await.issuers.iter().any(|issuer| issuer
+            .origins
+            .iter()
+            .any(|origin| origin == DYNAMIC_LOG_ORIGIN)),
+        "empty v2 registry must retain the dynamic issuer for seven days",
     );
     let r = post_add_checkpoint(&same_size_body).await;
     assert_eq!(
         r.status,
-        404,
-        "removed dynamic origin: body={:?}",
+        200,
+        "retained dynamic origin: body={:?}",
         String::from_utf8_lossy(&r.body),
     );
 
