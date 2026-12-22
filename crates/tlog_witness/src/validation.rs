@@ -485,6 +485,25 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn add_checkpoint_rejects_long_origin() {
+        let origin = "a".repeat(256);
+        let text = format!(
+            "{origin}\n1\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(record_hash(b"entry").0)
+        );
+        let sig = NoteSignature::new(
+            KeyName::new("log.example".to_owned()).unwrap(),
+            0,
+            vec![1; 64],
+        );
+        let note = Note::new(text.as_bytes(), &[sig]).unwrap();
+        let body = format!("old 0\n\n{}", String::from_utf8(note.to_bytes()).unwrap());
+
+        let err = validate_add_checkpoint_request(body.as_bytes()).unwrap_err();
+        assert!(matches!(err, AddCheckpointValidationError::Checkpoint(_)));
+    }
+
     fn checkpoint_signature(id: u32) -> NoteSignature {
         NoteSignature::new(
             KeyName::new("log.example".to_owned()).unwrap(),

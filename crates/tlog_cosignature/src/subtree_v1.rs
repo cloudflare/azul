@@ -134,22 +134,18 @@ const CHECKPOINT_COSIGNATURE_LEN: usize = 8 + MLDSA_44_SIGNATURE_LEN;
 /// [`SubtreeV1NoteVerifier::verify_subtree`] entry points take a
 /// `&`[`Subtree`] and so enforce this at the type level.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `log_origin` is empty or longer than 255 bytes — the
-/// `cosigned_message` struct's `log_origin<1..2^8-1>` field is TLS-style
-/// length-prefixed and cannot encode either case. The `cosigner_name`
-/// length is already enforced at construction time by
+/// Returns [`NoteError::Format`] if `log_origin` is empty or longer than
+/// 255 bytes. The `cosigned_message` struct's `log_origin<1..2^8-1>`
+/// field is TLS-style length-prefixed and cannot encode either case. The
+/// `cosigner_name` length is already enforced at construction time by
 /// [`KeyName::new`][signed_note::KeyName::new], which caps at
 /// [`KeyName::MAX_LEN`][signed_note::KeyName::MAX_LEN] = 255 bytes for
 /// exactly this reason.
 ///
-/// The internal `unwrap` calls on `Vec<u8>` writes cannot fail; they
-/// are infallible operations on a growable buffer.
-///
 /// [spec]: https://c2sp.org/tlog-cosignature
 /// [mtc]: https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/
-#[must_use]
 pub fn build_cosigned_message(
     cosigner_name: &KeyName,
     timestamp: u64,
@@ -157,29 +153,29 @@ pub fn build_cosigned_message(
     start: u64,
     end: u64,
     hash: &Hash,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, NoteError> {
     let name_bytes = cosigner_name.as_str().as_bytes();
     let origin_bytes = log_origin.as_bytes();
-    debug_assert!(
-        (1..=255).contains(&name_bytes.len()),
-        "cosigner_name violates KeyName length invariant",
-    );
-    assert!(
-        (1..=255).contains(&origin_bytes.len()),
-        "log_origin must be 1..=255 bytes per the spec",
-    );
+    if !(1..=255).contains(&name_bytes.len()) || !(1..=255).contains(&origin_bytes.len()) {
+        return Err(NoteError::Format);
+    }
 
     let mut buf = Vec::with_capacity(
         LABEL.len() + 1 + name_bytes.len() + 8 + 1 + origin_bytes.len() + 8 + 8 + HASH_SIZE,
     );
     buf.extend_from_slice(LABEL);
-    buf.write_length_prefixed(name_bytes, 1).unwrap();
-    buf.write_u64::<BigEndian>(timestamp).unwrap();
-    buf.write_length_prefixed(origin_bytes, 1).unwrap();
-    buf.write_u64::<BigEndian>(start).unwrap();
-    buf.write_u64::<BigEndian>(end).unwrap();
+    buf.write_length_prefixed(name_bytes, 1)
+        .map_err(|_| NoteError::Format)?;
+    buf.write_u64::<BigEndian>(timestamp)
+        .map_err(|_| NoteError::Format)?;
+    buf.write_length_prefixed(origin_bytes, 1)
+        .map_err(|_| NoteError::Format)?;
+    buf.write_u64::<BigEndian>(start)
+        .map_err(|_| NoteError::Format)?;
+    buf.write_u64::<BigEndian>(end)
+        .map_err(|_| NoteError::Format)?;
     buf.extend_from_slice(&hash.0);
-    buf
+    Ok(buf)
 }
 
 /// Build a checkpoint cosignature value:
@@ -271,14 +267,18 @@ impl SubtreeV1CheckpointSigner {
     /// `[start, end)` subtree per draft-ietf-plants-merkle-tree-certs
     /// §4.1 (`start < end`, alignment to the next-power-of-two width).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `log_origin` does not satisfy the TLS-presentation
-    /// `opaque<1..2^8-1>` length bound.
+    /// Returns [`NoteError::Format`] if `log_origin` does not satisfy the
+    /// TLS-presentation `opaque<1..2^8-1>` length bound.
     ///
     /// [spec]: https://c2sp.org/tlog-cosignature
-    #[must_use]
-    pub fn sign_subtree(&self, log_origin: &str, subtree: &Subtree, hash: &Hash) -> NoteSignature {
+    pub fn sign_subtree(
+        &self,
+        log_origin: &str,
+        subtree: &Subtree,
+        hash: &Hash,
+    ) -> Result<NoteSignature, NoteError> {
         self.sign_subtree_range(log_origin, subtree.lo(), subtree.hi(), hash)
     }
 
@@ -288,14 +288,14 @@ impl SubtreeV1CheckpointSigner {
         start: u64,
         end: u64,
         hash: &Hash,
-    ) -> NoteSignature {
-        let msg = build_cosigned_message(self.v.name(), 0, log_origin, start, end, hash);
+    ) -> Result<NoteSignature, NoteError> {
+        let msg = build_cosigned_message(self.v.name(), 0, log_origin, start, end, hash)?;
         let sig: MlDsaSignature<MlDsa44> = self.k.sign(&msg);
-        NoteSignature::new(
+        Ok(NoteSignature::new(
             self.v.name().clone(),
             self.v.key_id(),
             sig.encode().as_slice().to_vec(),
-        )
+        ))
     }
 
     fn sign_checkpoint_range(
@@ -305,7 +305,7 @@ impl SubtreeV1CheckpointSigner {
         start: u64,
         end: u64,
         hash: &Hash,
-    ) -> NoteSignature {
+    ) -> Result<NoteSignature, NoteError> {
         let msg = build_cosigned_message(
             self.v.name(),
             timestamp_unix_secs,
@@ -313,10 +313,14 @@ impl SubtreeV1CheckpointSigner {
             start,
             end,
             hash,
-        );
+        )?;
         let sig: MlDsaSignature<MlDsa44> = self.k.sign(&msg);
         let blob = checkpoint_cosignature(timestamp_unix_secs, sig.encode().as_slice());
-        NoteSignature::new(self.v.name().clone(), self.v.key_id(), blob)
+        Ok(NoteSignature::new(
+            self.v.name().clone(),
+            self.v.key_id(),
+            blob,
+        ))
     }
 }
 
@@ -337,13 +341,13 @@ impl CheckpointSigner for SubtreeV1CheckpointSigner {
         if checkpoint.size() == 0 && checkpoint.hash() != &EMPTY_HASH {
             return Err(NoteError::Format);
         }
-        Ok(self.sign_checkpoint_range(
+        self.sign_checkpoint_range(
             timestamp / 1000,
             checkpoint.origin(),
             0,
             checkpoint.size(),
             checkpoint.hash(),
-        ))
+        )
     }
 
     fn verifier(&self) -> Box<dyn NoteVerifier> {
@@ -454,7 +458,9 @@ impl SubtreeV1NoteVerifier {
         let Some(sig) = decode_signature(sig_blob) else {
             return false;
         };
-        let msg = build_cosigned_message(&self.name, 0, log_origin, start, end, hash);
+        let Ok(msg) = build_cosigned_message(&self.name, 0, log_origin, start, end, hash) else {
+            return false;
+        };
         MlDsaVerifier::verify(&self.verifying_key, &msg, &sig).is_ok()
     }
 }
@@ -488,14 +494,16 @@ impl NoteVerifier for SubtreeV1NoteVerifier {
         let Some(sig) = decode_signature(&sig_blob[8..]) else {
             return false;
         };
-        let msg = build_cosigned_message(
+        let Ok(msg) = build_cosigned_message(
             &self.name,
             timestamp,
             checkpoint.origin(),
             0,
             checkpoint.size(),
             checkpoint.hash(),
-        );
+        ) else {
+            return false;
+        };
         MlDsaVerifier::verify(&self.verifying_key, &msg, &sig).is_ok()
     }
 
@@ -514,12 +522,15 @@ impl NoteVerifier for SubtreeV1NoteVerifier {
     /// Use [`Self::verify_subtree`] (or the [`NoteVerifier::verify`]
     /// path on this type) for that.
     ///
-    /// Returns [`NoteError::Timestamp`] if the blob length is wrong, or
-    /// if the seconds-to-millis conversion would overflow `u64`
-    /// (impossible for any timestamp this side of POSIX year 5.85e14).
+    /// A zero prefix returns `Ok(None)`: it makes no signing-time assertion.
+    /// Returns [`NoteError::Timestamp`] if the blob length is wrong or the
+    /// seconds-to-millis conversion overflows `u64`.
     fn extract_timestamp_millis(&self, sig_blob: &[u8]) -> Result<Option<u64>, NoteError> {
         let ts_secs =
             parse_checkpoint_cosignature_timestamp(sig_blob).ok_or(NoteError::Timestamp)?;
+        if ts_secs == 0 {
+            return Ok(None);
+        }
         let ts_millis = ts_secs.checked_mul(1000).ok_or(NoteError::Timestamp)?;
         Ok(Some(ts_millis))
     }
@@ -529,18 +540,8 @@ impl NoteVerifier for SubtreeV1NoteVerifier {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Read the 8-byte big-endian timestamp prefix from a
-/// checkpoint cosignature value, returning `None` unless the value is
-/// exactly [`CHECKPOINT_COSIGNATURE_LEN`] bytes (8-byte timestamp prefix
-/// + [`MLDSA_44_SIGNATURE_LEN`]-byte signature tail).
-///
-/// The exact-length check rejects malformed blobs at the parse layer
-/// rather than deferring to the signature decode, so callers using this
-/// helper for pre-verification ordering or rate-limiting can't be fed
-/// an attacker-supplied timestamp inside an over-long envelope.
-///
-/// Hardcoded to the ML-DSA-44 envelope length today; would take an
-/// algorithm descriptor when [`MLDSA_44_SIGNATURE_LEN`] does.
+/// Read the 8-byte big-endian prefix from a checkpoint cosignature value.
+/// Returns `None` if the value is not [`CHECKPOINT_COSIGNATURE_LEN`] bytes.
 fn parse_checkpoint_cosignature_timestamp(sig_blob: &[u8]) -> Option<u64> {
     if sig_blob.len() != CHECKPOINT_COSIGNATURE_LEN {
         return None;
@@ -582,11 +583,13 @@ mod tests {
     fn zero_start_subtree_sign_verify_roundtrip() {
         let sk = signing_key(1);
         let signer = SubtreeV1CheckpointSigner::new(name("witness.example/w"), sk.clone());
-        let sig = signer.sign_subtree(
-            "log.example/origin",
-            &subtree(0, 42),
-            &Hash([0x33u8; HASH_SIZE]),
-        );
+        let sig = signer
+            .sign_subtree(
+                "log.example/origin",
+                &subtree(0, 42),
+                &Hash([0x33u8; HASH_SIZE]),
+            )
+            .unwrap();
         assert_eq!(sig.signature().len(), MLDSA_44_SIGNATURE_LEN);
 
         let verifier = SubtreeV1NoteVerifier::new(name("witness.example/w"), sk.verifying_key());
@@ -603,11 +606,13 @@ mod tests {
     fn subtree_sign_verify_roundtrip() {
         let sk = signing_key(2);
         let signer = SubtreeV1CheckpointSigner::new(name("ca.example/c"), sk.clone());
-        let sig = signer.sign_subtree(
-            "log.example/origin",
-            &subtree(8, 16),
-            &Hash([0x77u8; HASH_SIZE]),
-        );
+        let sig = signer
+            .sign_subtree(
+                "log.example/origin",
+                &subtree(8, 16),
+                &Hash([0x77u8; HASH_SIZE]),
+            )
+            .unwrap();
 
         let verifier = SubtreeV1NoteVerifier::new(name("ca.example/c"), sk.verifying_key());
         assert!(verifier.verify_subtree(
@@ -618,13 +623,34 @@ mod tests {
         ));
     }
 
+    /// `build_cosigned_message` rejects origins outside the TLS `opaque`
+    /// length bound instead of panicking.
+    #[test]
+    fn build_cosigned_message_rejects_long_origin() {
+        let n = name("witness/w");
+        let hash = Hash([0u8; HASH_SIZE]);
+        assert!(build_cosigned_message(&n, 0, &"a".repeat(255), 0, 1, &hash).is_ok());
+        assert!(build_cosigned_message(&n, 0, &"a".repeat(256), 0, 1, &hash).is_err());
+
+        let sk = signing_key(6);
+        let signer = SubtreeV1CheckpointSigner::new(n.clone(), sk.clone());
+        assert!(
+            signer
+                .sign_subtree(&"a".repeat(256), &subtree(0, 1), &hash)
+                .is_err()
+        );
+        let verifier = SubtreeV1NoteVerifier::new(n, sk.verifying_key());
+        assert!(!verifier.verify_subtree(&"a".repeat(256), &subtree(0, 1), &hash, &[0; 2420]));
+    }
+
     /// `verify_subtree` rejects the old zero-prefixed signature value.
     #[test]
     fn verify_rejects_timestamp_prefix() {
         let sk = signing_key(3);
         let name = name("witness/w");
         let verifier = SubtreeV1NoteVerifier::new(name.clone(), sk.verifying_key());
-        let msg = build_cosigned_message(&name, 0, "log/origin", 4, 8, &Hash([0u8; HASH_SIZE]));
+        let msg =
+            build_cosigned_message(&name, 0, "log/origin", 4, 8, &Hash([0u8; HASH_SIZE])).unwrap();
         let raw_sig: MlDsaSignature<MlDsa44> = sk.sign(&msg);
         let mut blob = vec![0; 8];
         blob.extend_from_slice(raw_sig.encode().as_slice());
@@ -643,7 +669,9 @@ mod tests {
     fn verify_rejects_mismatched_subtree() {
         let sk = signing_key(4);
         let signer = SubtreeV1CheckpointSigner::new(name("w"), sk.clone());
-        let sig = signer.sign_subtree("log", &subtree(0, 100), &Hash([0xAAu8; HASH_SIZE]));
+        let sig = signer
+            .sign_subtree("log", &subtree(0, 100), &Hash([0xAAu8; HASH_SIZE]))
+            .unwrap();
 
         let verifier = SubtreeV1NoteVerifier::new(name("w"), sk.verifying_key());
         // Different subtree (and a valid one in its own right per
@@ -731,7 +759,8 @@ mod tests {
             0x0910_1112_1314_1516,
             0x1718_191a_1b1c_1d1e,
             &Hash([0x42u8; HASH_SIZE]),
-        );
+        )
+        .unwrap();
 
         let mut expected = Vec::new();
         expected.extend_from_slice(b"subtree/v1\n\x00");
@@ -825,10 +854,30 @@ mod tests {
         let too_long = vec![0u8; CHECKPOINT_COSIGNATURE_LEN + 1];
         assert!(v.extract_timestamp_millis(&too_long).is_err());
 
-        // Exact length is accepted (even with garbage tail — the helper
-        // is parse-only).
-        let exact = vec![0u8; CHECKPOINT_COSIGNATURE_LEN];
-        assert_eq!(v.extract_timestamp_millis(&exact).unwrap(), Some(0));
+        // Exact length with a non-zero timestamp is accepted (parse-only).
+        let mut exact = vec![0u8; CHECKPOINT_COSIGNATURE_LEN];
+        exact[..8].copy_from_slice(&1_u64.to_be_bytes());
+        assert_eq!(v.extract_timestamp_millis(&exact).unwrap(), Some(1000));
+    }
+
+    #[test]
+    fn open_checkpoint_reports_zero_timestamp_as_absent() {
+        use signed_note::{Note, VerifierList};
+        use tlog_checkpoint::open_checkpoint;
+
+        let signer = SubtreeV1CheckpointSigner::new(name("witness.example/w"), signing_key(11));
+        let origin = "log.example/origin";
+        let cp = CheckpointText::new(origin, 42, Hash([0x22; HASH_SIZE]), &[]).unwrap();
+        let verifiers = VerifierList::new(vec![signer.verifier()]);
+
+        for (millis, expected) in [(0, None), (999, None), (1000, Some(1000))] {
+            let sig = signer.sign(millis, &cp).unwrap();
+            let note = Note::new(&cp.to_bytes(), &[sig]).unwrap();
+            let (parsed, timestamp) =
+                open_checkpoint(origin, &verifiers, 1000, &note.to_bytes()).unwrap();
+            assert_eq!(parsed, cp);
+            assert_eq!(timestamp, expected);
+        }
     }
 
     #[test]

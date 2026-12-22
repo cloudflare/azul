@@ -407,8 +407,22 @@ impl VerifierList {
         VerifierList { map }
     }
 
-    /// The set of all key IDs in this verifier list
+    /// The set of all `(key name, key ID)` pairs in this verifier list.
+    ///
+    /// Use this rather than [`Self::key_ids`] when checking that every
+    /// configured verifier signed: distinct verifiers can share a 32-bit key
+    /// ID.
     #[must_use]
+    pub fn keys(&self) -> BTreeSet<(KeyName, u32)> {
+        self.map.keys().cloned().collect()
+    }
+
+    /// The set of all key IDs in this verifier list.
+    ///
+    /// This collapses distinct verifiers that share a 32-bit key ID. Prefer
+    /// [`Self::keys`] for quorum checks.
+    #[must_use]
+    #[deprecated(note = "use `keys` to distinguish verifiers that share a key ID")]
     pub fn key_ids(&self) -> BTreeSet<u32> {
         self.map.keys().map(|(_name, id)| *id).collect()
     }
@@ -852,6 +866,50 @@ mod tests {
         fn verifier(&self, _name: &KeyName, _id: u32) -> Result<&dyn NoteVerifier, NoteError> {
             Ok(&*self.v)
         }
+    }
+
+    struct StaticVerifier {
+        name: KeyName,
+        id: u32,
+    }
+
+    impl NoteVerifier for StaticVerifier {
+        fn name(&self) -> &KeyName {
+            &self.name
+        }
+
+        fn key_id(&self) -> u32 {
+            self.id
+        }
+
+        fn verify(&self, _msg: &[u8], _sig: &[u8]) -> bool {
+            false
+        }
+
+        fn extract_timestamp_millis(&self, _sig: &[u8]) -> Result<Option<u64>, NoteError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn verifier_list_keys_distinguish_same_id() {
+        let a = KeyName::new("a".into()).unwrap();
+        let b = KeyName::new("b".into()).unwrap();
+        let list = VerifierList::new(vec![
+            Box::new(StaticVerifier {
+                name: a.clone(),
+                id: 7,
+            }),
+            Box::new(StaticVerifier {
+                name: b.clone(),
+                id: 7,
+            }),
+        ]);
+
+        let keys = list.keys();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&(a, 7)));
+        assert!(keys.contains(&(b, 7)));
     }
 
     #[test]

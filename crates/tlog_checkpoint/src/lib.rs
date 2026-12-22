@@ -202,6 +202,16 @@ impl fmt::Display for MalformedCheckpointTextError {
     }
 }
 
+/// Returns whether `origin` satisfies the C2SP log origin grammar: non-empty,
+/// at most 255 bytes, and free of Unicode spaces, `+`, and control characters.
+fn valid_origin(origin: &str) -> bool {
+    !origin.is_empty()
+        && origin.len() <= 255
+        && !origin
+            .chars()
+            .any(|c| c.is_whitespace() || c == '+' || c.is_control())
+}
+
 impl CheckpointText {
     /// Return the checkpoint's origin.
     #[must_use]
@@ -228,8 +238,10 @@ impl CheckpointText {
         &self.extension
     }
 
-    /// Return a new checkpoint text with the given arguments. `origin` MUST be nonempty, and items
-    /// in `extensions` MUST be nonempty and free of newlines.
+    /// Return a new checkpoint text with the given arguments. `origin` MUST be
+    /// a valid C2SP log origin (non-empty, at most 255 bytes, and free of
+    /// Unicode spaces, `+`, and control characters), and items in `extensions`
+    /// MUST be nonempty and free of newlines.
     ///
     /// # Errors
     ///
@@ -241,7 +253,7 @@ impl CheckpointText {
         hash: Hash,
         extensions: &[&str],
     ) -> Result<Self, MalformedCheckpointTextError> {
-        if origin.is_empty() {
+        if !valid_origin(origin) {
             return Err(MalformedCheckpointTextError);
         }
 
@@ -456,18 +468,27 @@ pub fn open_checkpoint(
 ) -> Result<(CheckpointText, Option<UnixTimestampMillis>), CheckpointError> {
     // A checkpoint is a signed note whose text is a CheckpointText
     let n = Note::from_bytes(checkpoint_bytes)?;
+
+    // Parse and check the origin before verifying signatures. Signature
+    // verification may process attacker-controlled origins, so reject a
+    // mismatched or malformed checkpoint first.
+    let checkpoint_text = CheckpointText::from_bytes(n.text())?;
+    if checkpoint_text.origin() != origin {
+        return Err(CheckpointError::OriginMismatch);
+    }
+
     let (verified_sigs, _) = n.verify(verifiers)?;
 
-    // Go through the signatures and make sure we find all the key IDs in our verifiers list
-    let mut key_ids_to_observe = verifiers.key_ids();
+    // Go through the signatures and make sure we find all the keys in our verifiers list
+    let mut keys_to_observe = verifiers.keys();
     // The latest timestamp of the signatures in the note. We use this to check that nothing was signed in the future
     let mut latest_timestamp: Option<UnixTimestampMillis> = None;
     for sig in &verified_sigs {
         // Fetch the verifier for this signature, if it's here
         let verif = match verifiers.verifier(sig.name(), sig.id()) {
             Ok(v) => {
-                // We've now observed this key ID. Remove it from the list
-                key_ids_to_observe.remove(&sig.id());
+                // We've now observed this key. Remove it from the list
+                keys_to_observe.remove(&(sig.name().clone(), sig.id()));
                 v
             }
             Err(_) => continue,
@@ -481,16 +502,12 @@ pub fn open_checkpoint(
     }
 
     // If we didn't see all the verifiers we wanted to see, error
-    if !key_ids_to_observe.is_empty() {
+    if !keys_to_observe.is_empty() {
         return Err(CheckpointError::MissingVerifierSignature);
     }
 
-    let checkpoint_text = CheckpointText::from_bytes(n.text())?;
     if current_time < latest_timestamp.unwrap_or(0) {
         return Err(CheckpointError::InvalidTimestamp);
-    }
-    if checkpoint_text.origin() != origin {
-        return Err(CheckpointError::OriginMismatch);
     }
 
     Ok((checkpoint_text, latest_timestamp))
@@ -711,6 +728,83 @@ mod tests {
             assert!(c.is_ok());
             assert!(text.starts_with(&c.unwrap().to_bytes()));
         }
+    }
+
+    #[test]
+    fn test_origin_validation() {
+        let hash = record_hash(b"x");
+        assert!(CheckpointText::new(&"a".repeat(255), 1, hash, &[]).is_ok());
+        assert!(CheckpointText::new(&"a".repeat(256), 1, hash, &[]).is_err());
+        for origin in ["a b", "a+b", "a\tb", "a\u{0}b"] {
+            assert!(
+                CheckpointText::new(origin, 1, hash, &[]).is_err(),
+                "accepted invalid origin {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_open_checkpoint_rejects_long_origin_before_verify() {
+        let origin = "a".repeat(256);
+        let text = format!("{origin}\n123\n{}\n", record_hash(b"x"));
+        let sig = NoteSignature::new(KeyName::new("unused".into()).unwrap(), 0, vec![0; 64]);
+        let note = Note::new(text.as_bytes(), &[sig]).unwrap();
+        let err = open_checkpoint(
+            "example.com/log",
+            &VerifierList::new(vec![]),
+            0,
+            &note.to_bytes(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CheckpointError::MalformedCheckpoint(_)));
+    }
+
+    #[test]
+    fn test_open_checkpoint_requires_all_verifiers_with_colliding_key_id() {
+        struct FixedKeyIdVerifier {
+            name: KeyName,
+            id: u32,
+        }
+
+        impl NoteVerifier for FixedKeyIdVerifier {
+            fn name(&self) -> &KeyName {
+                &self.name
+            }
+
+            fn key_id(&self) -> u32 {
+                self.id
+            }
+
+            fn verify(&self, _msg: &[u8], _sig: &[u8]) -> bool {
+                true
+            }
+
+            fn extract_timestamp_millis(&self, _sig: &[u8]) -> Result<Option<u64>, NoteError> {
+                Ok(None)
+            }
+        }
+
+        let origin = "example.com/origin";
+        let cp = CheckpointText::new(origin, 4, record_hash(b"x"), &[]).unwrap();
+        let name_a = KeyName::new("witness-a.example".into()).unwrap();
+        let name_b = KeyName::new("witness-b.example".into()).unwrap();
+        let shared_id = 0x1234_5678;
+
+        let sig_a = NoteSignature::new(name_a.clone(), shared_id, vec![0; 64]);
+        let note = Note::new(&cp.to_bytes(), &[sig_a]).unwrap();
+        let verifiers = VerifierList::new(vec![
+            Box::new(FixedKeyIdVerifier {
+                name: name_a,
+                id: shared_id,
+            }),
+            Box::new(FixedKeyIdVerifier {
+                name: name_b,
+                id: shared_id,
+            }),
+        ]);
+
+        let err = open_checkpoint(origin, &verifiers, 0, &note.to_bytes()).unwrap_err();
+        assert!(matches!(err, CheckpointError::MissingVerifierSignature));
     }
 
     #[test]
