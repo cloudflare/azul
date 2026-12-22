@@ -398,7 +398,9 @@ impl Tile {
     ///
     /// # Errors
     ///
-    /// Returns an error if `read_hashes` returns an error when attempting to read indexes.
+    /// Returns [`TlogError::InvalidTile`] if the height is outside `1..=30`,
+    /// `h * l >= 64`, or a storage index cannot be represented as a `u64`.
+    /// Propagates errors from [`HashReader::read_hashes`].
     ///
     /// # Panics
     ///
