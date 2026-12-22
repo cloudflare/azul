@@ -20,6 +20,15 @@ Registry versions are opaque identifiers because the upstream schema does not
 require semantic-version syntax. Replacement rejects changed content under the
 same version and parseable timestamp regressions.
 
+Each issuer expands to the log numbers Chrome trusts, 1 through 5, starting at
+its `min_log_number`. When an issuer key disappears from `cosigners.json`, its
+logs stay active for seven days after the sync first observes the absence,
+following CQRP Policy Section 3.2.2; if the issuer returns, the absence timer
+clears. Retained logs remain trusted and served until the timer expires. The
+mirror cleaner deletes only orphaned partial tiles after their full tile exists
+and never prunes full tiles or entries, so it does not prune entries at or
+above `safe_to_prune_before`.
+
 A read that finds no snapshot synchronizes once before falling back to an empty
 registry, so a fresh deployment serves dynamic origins before the first hourly
 event. A failure there is logged and leaves the static logs servable.

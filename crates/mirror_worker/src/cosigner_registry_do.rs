@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Cloudflare, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures_util::TryStreamExt as _;
 use ml_dsa::{MlDsa44, VerifyingKey as MlDsaVerifyingKey};
@@ -24,6 +24,8 @@ const DEFAULT_COSIGNERS_JSON_URL: &str = "https://www.gstatic.com/mtcs/cosigners
 const DEFAULT_COSIGNERS_PEM_URL: &str = "https://www.gstatic.com/mtcs/cosigners/v1/cosigners.pem";
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_PEM_BYTES: usize = 2 * 1024 * 1024;
+const NORMALIZATION_VERSION: u32 = 1;
+const REMOVAL_RETENTION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct RegistryLog {
@@ -39,10 +41,20 @@ pub(crate) struct RegistryLog {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct RetainedLog {
+    pub(crate) log: RegistryLog,
+    pub(crate) absent_since_millis: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct RegistryRecord {
     pub(crate) version: String,
     pub(crate) timestamp: Option<String>,
+    #[serde(default)]
+    pub(crate) normalization_version: u32,
     pub(crate) logs: Vec<RegistryLog>,
+    #[serde(default)]
+    pub(crate) retained: Vec<RetainedLog>,
 }
 
 #[derive(Deserialize)]
@@ -136,19 +148,25 @@ impl CosignerRegistry {
                     fetch_bounded(&self.json_url, MAX_JSON_BYTES),
                     fetch_bounded(&self.pem_url, MAX_PEM_BYTES),
                 )?;
-                let record = normalize_registry(&json, &pem).map_err(Error::from)?;
+                let candidate = normalize_registry(&json, &pem).map_err(Error::from)?;
                 let current = self
                     .state
                     .storage()
                     .get::<RegistryRecord>(REGISTRY_KEY)
                     .await?;
-                validate_replacement(current.as_ref(), &record).map_err(Error::from)?;
+                validate_replacement(current.as_ref(), &candidate).map_err(Error::from)?;
+                let record = apply_retention(
+                    current.as_ref(),
+                    candidate,
+                    generic_log_worker::util::now_millis(),
+                );
                 let log_count = record.logs.len();
+                let retained_count = record.retained.len();
                 let version = record.version.clone();
                 self.state.storage().put(REGISTRY_KEY, &record).await?;
                 obs.registry_sync();
                 log::info!(
-                    "cosigner registry synchronized version {version} with {log_count} logs"
+                    "cosigner registry synchronized version {version} with {log_count} logs and {retained_count} retained logs"
                 );
                 Response::ok("cosigner registry synchronized")
             }
@@ -261,7 +279,7 @@ fn normalize_registry(json: &[u8], pem: &[u8]) -> Result<RegistryRecord, String>
         MlDsaVerifyingKey::<MlDsa44>::from_public_key_der(public_key)
             .map_err(|e| format!("issuers[{index}] ML-DSA-44 key: {e}"))?;
         let signer_name = format!("oid/{oid}");
-        for log_number in min_log_number..=4 {
+        for log_number in min_log_number..=5 {
             logs.push(RegistryLog {
                 description: issuer.friendly_name.clone(),
                 origin: format!("{signer_name}.0.{log_number}"),
@@ -275,8 +293,49 @@ fn normalize_registry(json: &[u8], pem: &[u8]) -> Result<RegistryRecord, String>
     Ok(RegistryRecord {
         version: document.version,
         timestamp: document.timestamp,
+        normalization_version: NORMALIZATION_VERSION,
         logs,
+        retained: Vec::new(),
     })
+}
+
+fn apply_retention(
+    current: Option<&RegistryRecord>,
+    mut candidate: RegistryRecord,
+    now_millis: u64,
+) -> RegistryRecord {
+    let active: BTreeSet<(String, Vec<u8>)> = candidate
+        .logs
+        .iter()
+        .map(|log| (log.origin.clone(), log.public_key.clone()))
+        .collect();
+    let mut retained = BTreeMap::new();
+    if let Some(current) = current {
+        for entry in &current.retained {
+            let id = (entry.log.origin.clone(), entry.log.public_key.clone());
+            if active.contains(&id)
+                || now_millis.saturating_sub(entry.absent_since_millis) >= REMOVAL_RETENTION_MILLIS
+            {
+                continue;
+            }
+            retained.insert(id, entry.clone());
+        }
+        for log in &current.logs {
+            let id = (log.origin.clone(), log.public_key.clone());
+            if active.contains(&id) || retained.contains_key(&id) {
+                continue;
+            }
+            retained.insert(
+                id,
+                RetainedLog {
+                    log: log.clone(),
+                    absent_since_millis: now_millis,
+                },
+            );
+        }
+    }
+    candidate.retained = retained.into_values().collect();
+    candidate
 }
 
 fn validate_replacement(
@@ -286,7 +345,10 @@ fn validate_replacement(
     let Some(current) = current else {
         return Ok(());
     };
-    if current.version == candidate.version && current.logs != candidate.logs {
+    if current.version == candidate.version
+        && current.normalization_version == candidate.normalization_version
+        && current.logs != candidate.logs
+    {
         return Err(format!(
             "cosigner registry version {} has different normalized content",
             candidate.version
@@ -398,24 +460,37 @@ pub(crate) async fn log_verifiers(
     if let Some(keys) = crate::LOG_KEYS.get(origin) {
         return Ok(Some(log_verifiers_for_keys(keys)));
     }
-    let Some(log) = merged_registry_logs(registry_record(env).await?)
+    let logs: Vec<RegistryLog> = merged_registry_logs(registry_record(env).await?)
         .into_iter()
-        .find(|log| log.origin == origin)
-    else {
+        .filter(|log| log.origin == origin)
+        .collect();
+    if logs.is_empty() {
         return Ok(None);
-    };
-    let name = signed_note::KeyName::new(log.signer_name)
-        .map_err(|e| Error::from(format!("stored cosigner signer name: {e:?}")))?;
-    let verifying_key = MlDsaVerifyingKey::<MlDsa44>::from_public_key_der(&log.public_key)
-        .map_err(|e| Error::from(format!("stored cosigner key: {e}")))?;
-    Ok(Some(log_verifiers_for_keys(&[LogKey::SubtreeV1 {
-        name,
-        verifying_key,
-    }])))
+    }
+    let mut seen = BTreeSet::new();
+    let mut keys = Vec::new();
+    for log in logs {
+        if !seen.insert(log.public_key.clone()) {
+            continue;
+        }
+        let name = signed_note::KeyName::new(log.signer_name)
+            .map_err(|e| Error::from(format!("stored cosigner signer name: {e:?}")))?;
+        let verifying_key = MlDsaVerifyingKey::<MlDsa44>::from_public_key_der(&log.public_key)
+            .map_err(|e| Error::from(format!("stored cosigner key: {e}")))?;
+        keys.push(LogKey::SubtreeV1 {
+            name,
+            verifying_key,
+        });
+    }
+    Ok(Some(log_verifiers_for_keys(&keys)))
 }
 
 pub(crate) fn merged_registry_logs(record: Option<RegistryRecord>) -> Vec<RegistryLog> {
-    let mut logs = record.map_or_else(Vec::new, |record| record.logs);
+    let mut logs = record.map_or_else(Vec::new, |record| {
+        let mut logs = record.logs;
+        logs.extend(record.retained.into_iter().map(|retained| retained.log));
+        logs
+    });
     logs.retain(|log| {
         log.realm
             .as_ref()
@@ -471,7 +546,8 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 #[cfg(test)]
 mod tests {
     use super::{
-        RegistryLog, RegistryRecord, merged_registry_logs, normalize_registry, validate_replacement,
+        NORMALIZATION_VERSION, REMOVAL_RETENTION_MILLIS, RegistryLog, RegistryRecord, RetainedLog,
+        apply_retention, merged_registry_logs, normalize_registry, validate_replacement,
     };
     use ml_dsa::{Keypair as _, MlDsa44, SigningKey};
     use pkcs8::EncodePublicKey as _;
@@ -499,7 +575,7 @@ mod tests {
         let (json, pem, _) = fixture(Some(2));
         let registry = normalize_registry(json.as_bytes(), pem.as_bytes()).unwrap();
         assert_eq!(registry.version, "2.0.7");
-        assert_eq!(registry.logs.len(), 3);
+        assert_eq!(registry.logs.len(), 4);
         assert_eq!(
             registry.logs[0].signer_name,
             "oid/1.3.6.1.4.1.11129.11.99.1"
@@ -508,22 +584,19 @@ mod tests {
     }
 
     #[test]
-    fn defaults_min_log_number_and_expands_through_four() {
+    fn defaults_min_log_number_and_expands_through_five() {
         let (json, pem, _) = fixture(None);
         let registry = normalize_registry(json.as_bytes(), pem.as_bytes()).unwrap();
-        assert_eq!(registry.logs.len(), 4);
-        assert!(registry.logs[3].origin.ends_with(".0.4"));
+        assert_eq!(registry.logs.len(), 5);
+        assert!(registry.logs[4].origin.ends_with(".0.5"));
     }
 
     #[test]
-    fn min_log_number_above_window_generates_no_logs() {
+    fn min_log_number_five_generates_log_five() {
         let (json, pem, _) = fixture(Some(5));
-        assert_eq!(
-            normalize_registry(json.as_bytes(), pem.as_bytes())
-                .unwrap()
-                .logs,
-            Vec::<RegistryLog>::new()
-        );
+        let registry = normalize_registry(json.as_bytes(), pem.as_bytes()).unwrap();
+        assert_eq!(registry.logs.len(), 1);
+        assert!(registry.logs[0].origin.ends_with(".0.5"));
     }
 
     #[test]
@@ -610,7 +683,9 @@ mod tests {
         let logs = merged_registry_logs(Some(RegistryRecord {
             version: "1".to_owned(),
             timestamp: None,
+            normalization_version: NORMALIZATION_VERSION,
             logs: vec![dynamic],
+            retained: Vec::new(),
         }));
         assert_eq!(logs, Vec::<RegistryLog>::new());
     }
@@ -638,7 +713,9 @@ mod tests {
         merged_registry_logs(Some(RegistryRecord {
             version: "1".to_owned(),
             timestamp: None,
+            normalization_version: NORMALIZATION_VERSION,
             logs: vec![log],
+            retained: Vec::new(),
         }))
     }
 
@@ -679,6 +756,103 @@ mod tests {
     }
 
     #[test]
+    fn retains_removed_logs_for_seven_days_and_clears_on_reappearance() {
+        let (json, pem, _) = fixture(Some(1));
+        let current = normalize_registry(json.as_bytes(), pem.as_bytes()).unwrap();
+        let empty = normalize_registry(
+            br#"{"version":"2.0.8","timestamp":"2026-09-11T22:00:00Z","issuers":[]}"#,
+            pem.as_bytes(),
+        )
+        .unwrap();
+        let now = 1_000_000_000_000_u64;
+        let retained = apply_retention(Some(&current), empty.clone(), now);
+        assert!(retained.logs.is_empty());
+        assert_eq!(retained.retained.len(), 5);
+        assert!(
+            retained
+                .retained
+                .iter()
+                .all(|entry| entry.absent_since_millis == now)
+        );
+
+        let later = apply_retention(Some(&retained), empty.clone(), now + 60_000);
+        assert!(
+            later
+                .retained
+                .iter()
+                .all(|entry| entry.absent_since_millis == now)
+        );
+        let almost = apply_retention(
+            Some(&later),
+            empty.clone(),
+            now + REMOVAL_RETENTION_MILLIS - 1,
+        );
+        assert_eq!(almost.retained.len(), 5);
+        let expired = apply_retention(Some(&almost), empty, now + REMOVAL_RETENTION_MILLIS);
+        assert!(expired.retained.is_empty());
+
+        let reappeared = apply_retention(Some(&retained), current, now + 60_000);
+        assert!(reappeared.retained.is_empty());
+        assert_eq!(reappeared.logs.len(), 5);
+    }
+
+    #[test]
+    fn retains_old_key_when_same_origin_rotates_to_a_new_key() {
+        let realm = allowed_realm();
+        let mut old = dynamic_log(Some(&realm));
+        old.public_key = vec![1];
+        let mut new = dynamic_log(Some(&realm));
+        new.public_key = vec![2];
+        let current = RegistryRecord {
+            version: "1".to_owned(),
+            timestamp: None,
+            normalization_version: NORMALIZATION_VERSION,
+            logs: vec![old.clone()],
+            retained: Vec::new(),
+        };
+        let candidate = RegistryRecord {
+            version: "2".to_owned(),
+            timestamp: None,
+            normalization_version: NORMALIZATION_VERSION,
+            logs: vec![new.clone()],
+            retained: Vec::new(),
+        };
+        let retained = apply_retention(Some(&current), candidate, 100);
+        assert_eq!(retained.logs, vec![new]);
+        assert_eq!(retained.retained.len(), 1);
+        assert_eq!(retained.retained[0].log, old);
+        assert_eq!(merged_registry_logs(Some(retained)).len(), 2);
+    }
+
+    #[test]
+    fn merge_includes_retained_logs() {
+        let realm = allowed_realm();
+        let record = RegistryRecord {
+            version: "1".to_owned(),
+            timestamp: None,
+            normalization_version: NORMALIZATION_VERSION,
+            logs: Vec::new(),
+            retained: vec![RetainedLog {
+                log: dynamic_log(Some(&realm)),
+                absent_since_millis: 1,
+            }],
+        };
+        let logs = merged_registry_logs(Some(record));
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].realm.as_ref(), Some(&realm));
+    }
+
+    #[test]
+    fn allows_normalization_version_change_for_same_upstream_version() {
+        let (json, pem, _) = fixture(None);
+        let current = normalize_registry(json.as_bytes(), pem.as_bytes()).unwrap();
+        let mut old = current.clone();
+        old.normalization_version = 0;
+        old.logs.pop();
+        assert!(validate_replacement(Some(&old), &current).is_ok());
+    }
+
+    #[test]
     fn rejects_same_version_with_different_normalized_content() {
         let (json, pem, _) = fixture(None);
         let current = normalize_registry(json.as_bytes(), pem.as_bytes()).unwrap();
@@ -693,12 +867,16 @@ mod tests {
         let current = RegistryRecord {
             version: "opaque-a".to_owned(),
             timestamp: Some("2026-09-10T22:00:00Z".to_owned()),
+            normalization_version: NORMALIZATION_VERSION,
             logs: Vec::new(),
+            retained: Vec::new(),
         };
         let candidate = RegistryRecord {
             version: "opaque-b".to_owned(),
             timestamp: Some("2026-09-09T22:00:00Z".to_owned()),
+            normalization_version: NORMALIZATION_VERSION,
             logs: Vec::new(),
+            retained: Vec::new(),
         };
         assert!(validate_replacement(Some(&current), &candidate).is_err());
 
