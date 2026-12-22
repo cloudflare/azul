@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use tlog_core::{
-    HASH_SIZE, Hash, HashReader, TlogError, node_hash, split_stored_hash_index, stored_hash_count,
-    stored_hash_index, tree_hash_indexes,
+    HASH_SIZE, Hash, HashReader, TlogError, checked_stored_hash_index, node_hash,
+    split_stored_hash_index, stored_hash_count, stored_hash_index, tree_hash_indexes,
 };
 
 // To limit the size of any particular directory listing, we encode the (possibly very large)
@@ -36,6 +36,10 @@ const PATH_BASE: u64 = 1000;
 /// complete tile lists `2**H` hashes; a partial tile lists fewer.  Note that a tile represents the
 /// entire subtree of height `H` with those hashes as the leaves. The levels above `H*L` can be
 /// reconstructed by hashing the leaves.
+///
+/// Valid parameters satisfy `1 <= H <= 30`, `0 <= L <= 63`, `H*L < 64`, and
+/// `1 <= W <= 2**H`. The combined `H*L < 64` bound keeps the hash level within a
+/// `u64`-indexed tree.
 ///
 /// Each Tile can be encoded as a “tile coordinate path” of the form `tile/H/L/NNN[.p/W]`.  The
 /// `.p/W` suffix is present only for partial tiles, meaning `W < 2**H`.  The `NNN` element is an
@@ -52,8 +56,8 @@ const PATH_BASE: u64 = 1000;
 /// <https://research.swtch.com/tlog#tiling_a_log>.
 #[derive(Debug, Eq, Hash, PartialEq, Default, Clone, Copy)]
 pub struct Tile {
-    h: u8,                           // height of tile (1 ≤ H ≤ 30)
-    l: u8,                           // level in tiling (0 ≤ L ≤ 63)
+    h: u8,                           // height of tile (1 ≤ H ≤ 30; H*L < 64)
+    l: u8,                           // level in tiling (0 ≤ L ≤ 63; H*L < 64)
     n: u64,                          // number within level (0 ≤ N, unbounded)
     w: u32,                          // width of tile (1 ≤ W ≤ 2**H; 2**H is complete tile)
     data_path_opt: Option<PathElem>, // whether or not this is a data tile, and the data path element to use for encoding
@@ -80,16 +84,27 @@ impl fmt::Display for PathElem {
     }
 }
 
+/// Returns the hash level `h * l` for a tile, or `None` if it is not
+/// representable as a level below 64.
+fn hash_level(h: u8, l: u8) -> Option<u8> {
+    let level = u16::from(h) * u16::from(l);
+    u8::try_from(level).ok().filter(|level| *level < 64)
+}
+
 impl Tile {
     /// Return a new tile with the given parameters.
     ///
     /// # Panics
     ///
-    /// Panics if any of the tile parameters are outside the valid ranges.
+    /// Panics unless `1 <= h <= 30`, `l < 64`, `h * l < 64`, and
+    /// `1 <= w <= 2**h`.
     #[must_use]
     pub fn new(h: u8, l: u8, n: u64, w: u32, data_path_opt: Option<PathElem>) -> Self {
         assert!(
-            (1..=30).contains(&h) && l < 64 && (1..=(1 << h)).contains(&w),
+            (1..=30).contains(&h)
+                && l < 64
+                && hash_level(h, l).is_some()
+                && (1..=(1 << h)).contains(&w),
             "invalid tile"
         );
         Self {
@@ -137,14 +152,18 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// Panics if `h = 0`.
+    /// Panics if `h` is outside `1..=30`.
     #[must_use]
     pub fn new_tiles(h: u8, old_tree_size: u64, new_tree_size: u64) -> Vec<Self> {
+        assert!((1..=30).contains(&h), "invalid height {h}");
         let mut tiles = Vec::new();
         let mut l = 0;
-        while new_tree_size >> (h * l) > 0 {
-            let old_n = old_tree_size >> (h * l);
-            let new_n = new_tree_size >> (h * l);
+        while let Some(shift) = hash_level(h, l) {
+            if new_tree_size >> shift == 0 {
+                break;
+            }
+            let old_n = old_tree_size >> shift;
+            let new_n = new_tree_size >> shift;
             if old_n != new_n {
                 for n in (old_n >> h)..(new_n >> h) {
                     tiles.push(Self::new(h, l, n, 1 << h, None));
@@ -166,26 +185,36 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// Panics if `h = 0`.
+    /// Panics if `h` is outside `1..=30`.
     #[must_use]
     pub fn from_index(h: u8, index: u64) -> Self {
-        assert!(h != 0, "invalid height {h}");
-        let (t, _, _) = Tile::from_index_internal(h, index);
+        assert!((1..=30).contains(&h), "invalid height {h}");
+        let (t, _, _) =
+            Tile::from_index_internal(h, index).expect("stored hash index exceeds u64::MAX");
         t
     }
 
     // Returns the tile of height `h ≥ 1` storing the given hash index, which can be reconstructed
     // using `tile_hash(data[start:end])`.
-    fn from_index_internal(h: u8, index: u64) -> (Self, usize, usize) {
-        let (mut level, mut n) = split_stored_hash_index(index);
+    fn from_index_internal(h: u8, index: u64) -> Option<(Self, usize, usize)> {
+        if !(1..=30).contains(&h) {
+            return None;
+        }
+        let (mut level, n) = split_stored_hash_index(index);
         let t_l = level / h;
         level -= t_l * h;
-        let t_n = n << level >> h; // now level within tile
-        n -= t_n << h >> level;
-        let w = u32::try_from((n + 1) << level).unwrap(); // now n within tile at level
-        let start = usize::try_from(n << level).unwrap() * HASH_SIZE;
-        let end = usize::try_from((n + 1) << level).unwrap() * HASH_SIZE;
-        (Self::new(h, t_l, t_n, w, None), start, end)
+        let scale = 1_u64 << level;
+        let n_scaled = n.checked_mul(scale)?;
+        let t_n = n_scaled >> h; // now level within tile
+        let n = n.checked_sub((t_n.checked_mul(1_u64 << h)?) >> level)?;
+        let w = u32::try_from(n.checked_add(1)?.checked_mul(scale)?).ok()?; // now n within tile at level
+        let start = usize::try_from(n.checked_mul(scale)?)
+            .ok()?
+            .checked_mul(HASH_SIZE)?;
+        let end = usize::try_from(n.checked_add(1)?.checked_mul(scale)?)
+            .ok()?
+            .checked_mul(HASH_SIZE)?;
+        Some((Self::new(h, t_l, t_n, w, None), start, end))
     }
 
     /// Returns the hash at the given storage index.
@@ -199,7 +228,8 @@ impl Tile {
             return Err(TlogError::InvalidTile);
         }
 
-        let (t1, start, end) = Tile::from_index_internal(self.h, index);
+        let (t1, start, end) =
+            Tile::from_index_internal(self.h, index).ok_or(TlogError::InvalidTile)?;
         if self.l != t1.l || self.n != t1.n || self.w < t1.w {
             return Err(TlogError::InvalidTile);
         }
@@ -236,22 +266,25 @@ impl Tile {
 
     /// Returns the tile's `k`'th tile parent in the tiles for a tree of size `n`.  If there is no such
     /// parent, returns None.
-    ///
-    /// # Panics
-    ///
-    /// Panics if integer conversion fails.
     #[must_use]
     pub fn parent(&self, k: u8, n: u64) -> Option<Self> {
+        if !(1..=30).contains(&self.h) {
+            return None;
+        }
         let mut t = *self;
-        t.l += k;
-        t.n >>= k * t.h;
-        t.w = 1 << t.h;
-        let max = n >> (t.l * t.h);
-        if ((t.n << t.h) + u64::from(t.w)) >= max {
-            if (t.n << t.h) >= max {
-                return None;
-            }
-            t.w = u32::try_from(max - (t.n << t.h)).unwrap();
+        t.l = t.l.checked_add(k)?;
+        let parent_level = hash_level(k, t.h)?;
+        t.n >>= parent_level;
+        t.w = 1_u32 << t.h;
+        let level = hash_level(t.h, t.l)?;
+        let max = n >> level;
+        let tile_start = t.n.checked_mul(1_u64 << t.h)?;
+        if tile_start >= max {
+            return None;
+        }
+        let remaining = max - tile_start;
+        if remaining < u64::from(t.w) {
+            t.w = u32::try_from(remaining).ok()?;
         }
         Some(t)
     }
@@ -260,7 +293,8 @@ impl Tile {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path is invalid.
+    /// Returns an error if the path is invalid, including a height/level pair
+    /// with `h * l >= 64`.
     ///
     /// # Panics
     ///
@@ -310,6 +344,9 @@ impl Tile {
         next_idx += 1;
 
         if !(1..=30).contains(&h) {
+            return Err(BadPathError(path.into()));
+        }
+        if hash_level(h, l).is_none() {
             return Err(BadPathError(path.into()));
         }
 
@@ -367,15 +404,26 @@ impl Tile {
     ///
     /// Panics if `read_hashes` does not return the same number of hashes as passed-in indexes.
     pub fn read_data<R: HashReader>(&self, r: &R) -> Result<Vec<u8>, TlogError> {
+        if !(1..=30).contains(&self.h) {
+            return Err(TlogError::InvalidTile);
+        }
         let mut size = self.w as usize;
         if size == 0 {
             size = 1 << self.h;
         }
 
-        let start = self.n << self.h;
+        let level = hash_level(self.h, self.l).ok_or(TlogError::InvalidTile)?;
+        let start = self
+            .n
+            .checked_mul(1_u64 << self.h)
+            .ok_or(TlogError::InvalidTile)?;
         let mut indexes = Vec::with_capacity(size);
         for i in 0..size as u64 {
-            indexes.push(stored_hash_index(self.h * self.l, start + i));
+            let index = start
+                .checked_add(i)
+                .and_then(|n| checked_stored_hash_index(level, n))
+                .ok_or(TlogError::InvalidTile)?;
+            indexes.push(index);
         }
 
         let hashes = r.read_hashes(&indexes)?;
@@ -677,7 +725,10 @@ impl HashReader for TileHashReader<'_> {
             let Some(j) = tile_order.get(&p) else {
                 return Err(TlogError::BadMath);
             };
-            let h = p.hash_at_index(&data[*j], stored_hash_index(p.l * p.h, tile.n))?;
+            let index = hash_level(p.l, p.h)
+                .and_then(|level| checked_stored_hash_index(level, tile.n))
+                .ok_or(TlogError::BadMath)?;
+            let h = p.hash_at_index(&data[*j], index)?;
             if h != Tile::subtree_hash(&data[i]) {
                 return Err(TlogError::InconsistentTile);
             }
@@ -1145,14 +1196,28 @@ mod tests {
             ("tile/1/0/0.p/0", true, PathElem::Data, false),
             // Valid: minimum params support by library, with height
             ("tile/1/0/000", true, PathElem::Custom(""), true),
-            // Valid: all parameters at max supported by library
+            // Valid: max H, N, partial W, and max L for H = 30 (H * L < 64)
             (
-                "tile/30/63/x018/x446/x744/x073/x709/x551/615.p/1073741823",
+                "tile/30/2/x018/x446/x744/x073/x709/x551/615.p/1073741823",
                 true,
                 PathElem::Data,
                 true,
             ),
-            // Valid: same as above, with data path
+            // Valid: max L = 63 (requires H = 1 so H * L < 64)
+            (
+                "tile/1/63/x018/x446/x744/x073/x709/x551/615.p/1",
+                true,
+                PathElem::Data,
+                true,
+            ),
+            // Invalid: H * L >= 64
+            (
+                "tile/30/63/x018/x446/x744/x073/x709/x551/615.p/1073741823",
+                true,
+                PathElem::Data,
+                false,
+            ),
+            // Valid: max H, N, partial W with data path
             (
                 "tile/30/data/x018/x446/x744/x073/x709/x551/615.p/1073741823",
                 true,
@@ -1166,8 +1231,8 @@ mod tests {
                 PathElem::Data,
                 false,
             ),
-            // Invalid: non-canonical trailing zero path elements
-            ("tile/30/63/x000/615.p/1", true, PathElem::Data, false),
+            // Invalid: non-canonical leading zero path element
+            ("tile/30/2/x000/615.p/1", true, PathElem::Data, false),
             // Invalid: N > u64::MAX
             (
                 "tile/30/data/x018/x446/x744/x073/x709/x551/616.p/1073741823",
@@ -1191,7 +1256,7 @@ mod tests {
             ),
             // Invalid: L > 63
             (
-                "tile/30/64/x018/x446/x744/x073/x709/x551/615.p/1073741824",
+                "tile/1/64/x018/x446/x744/x073/x709/x551/615.p/1",
                 true,
                 PathElem::Data,
                 false,
@@ -1256,5 +1321,39 @@ mod tests {
                 assert_eq!(t.path(true), path);
             }
         }
+    }
+
+    #[test]
+    fn test_tile_shift_and_index_bounds() {
+        struct EmptyReader;
+        impl HashReader for EmptyReader {
+            fn read_hashes(&self, _: &[u64]) -> Result<Vec<Hash>, TlogError> {
+                Ok(vec![])
+            }
+        }
+
+        let tiles = Tile::new_tiles(8, (1_u64 << 56) - 1, 1_u64 << 56);
+        assert_eq!(tiles.len(), 8);
+        assert_eq!(tiles.last(), Some(&Tile::new(8, 7, 0, 1, None)));
+
+        let t = Tile::new(8, 0, 0, 1, None);
+        assert_eq!(t.parent(8, 1_u64 << 56), None);
+        assert_eq!(t.parent(u8::MAX, u64::MAX), None);
+        assert_eq!(Tile::default().parent(0, 1), None);
+
+        let edge = Tile::new(8, 0, u64::MAX >> 8, 1, None);
+        assert_eq!(
+            edge.parent(0, u64::MAX),
+            Some(Tile::new(8, 0, u64::MAX >> 8, 255, None))
+        );
+
+        let max_tile = Tile::from_index(8, u64::MAX);
+        assert_eq!(max_tile, Tile::new(8, 0, 1_u64 << 55, 1, None));
+
+        let overflowing = Tile::new(30, 2, 1, 1, None);
+        assert!(matches!(
+            overflowing.read_data(&EmptyReader),
+            Err(TlogError::InvalidTile)
+        ));
     }
 }

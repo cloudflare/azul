@@ -290,7 +290,10 @@ impl Keyring {
             ));
         }
         let message =
-            build_cosigned_message(&signer.name, 0, origin, subtree.lo(), subtree.hi(), hash);
+            build_cosigned_message(&signer.name, 0, origin, subtree.lo(), subtree.hi(), hash)
+                .map_err(|e| {
+                    KeyServiceError::InvalidArgument(format!("invalid log origin: {e:?}"))
+                })?;
         let signature = self.keyring.sign(signer, &message).await?;
         ml_dsa_cosignature(&signer.name, signer.key_id, None, &signature)
     }
@@ -327,7 +330,10 @@ impl Keyring {
                     0,
                     checkpoint.size(),
                     checkpoint.hash(),
-                );
+                )
+                .map_err(|e| {
+                    KeyServiceError::InvalidArgument(format!("invalid checkpoint origin: {e:?}"))
+                })?;
                 let signature = self.keyring.sign(signer, &message).await?;
                 Ok(ml_dsa_cosignature(
                     &signer.name,
@@ -552,7 +558,8 @@ mod tests {
             0,
             checkpoint.size(),
             checkpoint.hash(),
-        );
+        )
+        .unwrap();
         // The Rust signer and key service use the same empty ML-DSA context.
         let signature = key.sign_deterministic(&message, b"").unwrap();
         let remote =
@@ -573,13 +580,16 @@ mod tests {
             subtree.lo(),
             subtree.hi(),
             &hash,
-        );
+        )
+        .unwrap();
         let signature = key.sign_deterministic(&message, b"").unwrap();
         let remote =
             ml_dsa_cosignature(&name, key_id, None, signature.encode().as_slice()).unwrap();
         assert_eq!(
             remote,
-            local.sign_subtree(checkpoint.origin(), &subtree, &hash)
+            local
+                .sign_subtree(checkpoint.origin(), &subtree, &hash)
+                .unwrap()
         );
         assert!(
             SubtreeV1NoteVerifier::new(name.clone(), key.verifying_key()).verify_subtree(

@@ -214,7 +214,9 @@ impl IdentitySigner {
                 .sign_subtree(origin, subtree, hash, signer)
                 .await
                 .map_err(|e| worker::Error::from(e.to_string())),
-            Self::SubtreeV1 { signer, .. } => Ok(signer.sign_subtree(origin, subtree, hash)),
+            Self::SubtreeV1 { signer, .. } => signer
+                .sign_subtree(origin, subtree, hash)
+                .map_err(|e| Error::from(e.to_string())),
             Self::CosignatureV1 { .. } => {
                 Err(Error::from("Ed25519 keys do not support sign-subtree"))
             }

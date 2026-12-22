@@ -196,7 +196,10 @@ pub fn stored_hash_index(level: u8, n: u64) -> u64 {
     checked_stored_hash_index(level, n).expect("stored hash index exceeds u64::MAX")
 }
 
-fn checked_stored_hash_index(level: u8, n: u64) -> Option<u64> {
+/// Checked form of [`stored_hash_index`]. Returns `None` if the dense index
+/// exceeds [`u64::MAX`].
+#[must_use]
+pub fn checked_stored_hash_index(level: u8, n: u64) -> Option<u64> {
     // Level L's n'th hash is written right after level L+1's 2n+1'th hash.
     // Work our way down to the level 0 ordering.
     // We'll add back the original level count at the end.
@@ -220,7 +223,7 @@ fn checked_stored_hash_index(level: u8, n: u64) -> Option<u64> {
 ///
 /// # Panics
 ///
-/// Panics if `stored_hash_index` returns an invalid index, which should never happen.
+/// Panics if internal index math fails, which cannot happen for any `u64`.
 #[must_use]
 pub fn split_stored_hash_index(index: u64) -> (u8, u64) {
     // Determine level 0 record before index.
@@ -229,9 +232,12 @@ pub fn split_stored_hash_index(index: u64) -> (u8, u64) {
     let mut n = index / 2;
     let mut index_n = stored_hash_index(0, n);
     debug_assert!(index_n <= index, "bad math");
-    loop {
-        // Each new record n adds 1 + trailingZeros(n) hashes.
-        let x = index_n + 1 + u64::from((n + 1).trailing_zeros());
+    // Each new record n adds 1 + trailingZeros(n) hashes.
+    // Overflow means the next record's index exceeds u64::MAX >= index.
+    while let Some(x) = index_n
+        .checked_add(1)
+        .and_then(|v| v.checked_add(u64::from((n + 1).trailing_zeros())))
+    {
         if x > index {
             break;
         }
@@ -1470,6 +1476,13 @@ mod tests {
                 assert_eq!(n1, n);
             }
         }
+
+        for index in [u64::MAX, u64::MAX - 1, u64::MAX - 64, u64::MAX - 65] {
+            let (l, n) = split_stored_hash_index(index);
+            assert_eq!(checked_stored_hash_index(l, n), Some(index));
+        }
+        assert_eq!(split_stored_hash_index(u64::MAX), (0, 1 << 63));
+        assert_eq!(split_stored_hash_index(u64::MAX - 1), (63, 0));
     }
 
     #[test]
